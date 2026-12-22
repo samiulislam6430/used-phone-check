@@ -13,6 +13,8 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,50 +25,82 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK components
+      - name: Configure Android SDK and licenses
+        shell: bash
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-37.0" || sdkmanager "platforms;android-37" || true
-          sdkmanager "build-tools;36.0.0" || true
+          set +o pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "Using SDK_ROOT=$SDK_ROOT"
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          elif [ -x "$SDK_ROOT/tools/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/tools/bin/sdkmanager"
+          fi
+
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-37.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-37" || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;36.0.0" || true
+            echo "SDK_DIR=$(dirname "$SDKMANAGER")" >> "$GITHUB_ENV"
+          else
+            echo "Warning: sdkmanager not found; relying on pre-installed SDK / AGP auto-download"
+          fi
 
       - name: Prepare debug signing keystore
+        shell: bash
         run: |
           if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-          elif [ ! -f debug.keystore ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          fi
+          if [ -f debug.keystore ]; then
+            keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null 2>&1 || rm -f debug.keystore
+          fi
+          if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-
-      - name: Ensure Gradle wrapper is executable
-        run: chmod +x ./gradlew
+          ls -lh debug.keystore
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          build-root-directory: .
+          gradle-home-cache-cleanup: true
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8"
 
-      - name: Rename APK for easy download
+      - name: Prepare PartGuard.apk
+        shell: bash
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk PartGuard.apk
           ls -lh PartGuard.apk
 
-      - name: Upload APK as Workflow Artifact
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PartGuard-APK
           path: PartGuard.apk
+          if-no-files-found: error
 
       - name: Publish APK to GitHub Releases
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: latest-apk
           name: PartGuard APK (Latest Build)
@@ -74,4 +108,4 @@ jobs:
             Tap **PartGuard.apk** below to download and install on your Android phone.
             Built automatically from commit `${{ github.sha }}`.
           files: PartGuard.apk
-          make_latest: true
+          make_latest: 'true'
