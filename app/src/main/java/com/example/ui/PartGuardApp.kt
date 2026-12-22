@@ -181,6 +181,8 @@ fun PartGuardApp(
                                 onNavigateToTests = { currentTab = AppTab.TESTS },
                                 onNavigateToParts = { currentTab = AppTab.PARTS },
                                 onOpenStressTest = { viewModel.openTest(ManualTestId.CPU_GPU_STRESS) },
+                                onOpenStorageTest = { viewModel.openTest(ManualTestId.STORAGE_SPEED) },
+                                onOpenRefreshRateTest = { viewModel.openTest(ManualTestId.REFRESH_RATE_PUSH) },
                                 onOpenSaveReport = { showSaveDialog = true },
                                 modifier = constrainedModifier,
                             )

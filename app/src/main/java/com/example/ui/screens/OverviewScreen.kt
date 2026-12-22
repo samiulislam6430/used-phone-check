@@ -31,6 +31,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -91,6 +93,8 @@ fun OverviewScreen(
     onNavigateToTests: () -> Unit,
     onNavigateToParts: () -> Unit,
     onOpenStressTest: () -> Unit = {},
+    onOpenStorageTest: () -> Unit = {},
+    onOpenRefreshRateTest: () -> Unit = {},
     onOpenSaveReport: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -340,6 +344,36 @@ fun OverviewScreen(
                         },
                     )
                 }
+            }
+        }
+
+        // 2a-ii. Separate Dedicated Quick Cards: Storage Speed & Display Refresh Rate Hz
+        item {
+            val storageResult = manualResults[ManualTestId.STORAGE_SPEED] ?: TestResult.UNTESTED
+            val refreshResult = manualResults[ManualTestId.REFRESH_RATE_PUSH] ?: TestResult.UNTESTED
+            val maxHz = snapshot.display.supportedRefreshHz.maxOrNull()?.toInt() ?: 60
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                QuickToolCard(
+                    title = "Storage Speed",
+                    subtitle = "${snapshot.deepSpecs.storageType} • R/W",
+                    icon = Icons.Rounded.Storage,
+                    result = storageResult,
+                    onClick = onOpenStorageTest,
+                    testTag = "overview_storage_test_card",
+                    modifier = Modifier.weight(1f),
+                )
+                QuickToolCard(
+                    title = "Refresh Rate",
+                    subtitle = "Push max $maxHz Hz",
+                    icon = Icons.Rounded.Tune,
+                    result = refreshResult,
+                    onClick = onOpenRefreshRateTest,
+                    testTag = "overview_refresh_test_card",
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
 
@@ -699,6 +733,90 @@ private fun SignalCard(
                 Text(
                     text = signal.subtitle,
                     style = MonoTextStyle.copy(color = accent),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickToolCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    result: TestResult,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier,
+) {
+    val status = when (result) {
+        TestResult.PASS -> CheckStatus.PASS
+        TestResult.FAIL -> CheckStatus.ALERT
+        else -> CheckStatus.INFO
+    }
+    val accent = statusColor(status)
+    Surface(
+        modifier = modifier
+            .clip(MaterialTheme.shapes.medium)
+            .border(
+                1.dp,
+                when (result) {
+                    TestResult.PASS -> accent.copy(alpha = 0.55f)
+                    TestResult.FAIL -> accent.copy(alpha = 0.6f)
+                    else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                },
+                MaterialTheme.shapes.medium,
+            )
+            .clickable { onClick() }
+            .testTag(testTag),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                StatusPill(
+                    label = when (result) {
+                        TestResult.PASS -> "PASS"
+                        TestResult.FAIL -> "ISSUE"
+                        else -> "OPEN"
+                    },
+                    status = status,
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
