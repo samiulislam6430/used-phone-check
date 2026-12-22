@@ -54,6 +54,9 @@ data class BatteryTelemetry(
     val levelPercent: Int,
     val healthLabel: String,
     val healthStatus: CheckStatus,
+    val estimatedHealthPercent: Int?,
+    val healthSourceLabel: String?,
+    val estimatedFullMah: Int?,
     val temperatureCelsius: Float,
     val voltageMv: Int,
     val technology: String,
@@ -105,9 +108,32 @@ data class CriticalSignal(
     val status: CheckStatus,
 )
 
+data class FeatureCheckItem(
+    val name: String,
+    val present: Boolean,
+    val valueLabel: String,
+    val status: CheckStatus,
+)
+
+data class DeepHardwareSpecs(
+    val processorName: String,
+    val coreCount: Int,
+    val clockSpeedSummary: String,
+    val architectureAbi: String,
+    val ramType: String,
+    val ramTypeDetail: String,
+    val storageType: String,
+    val storageTypeDetail: String,
+    val displayPanelType: String,
+    val displayPanelHint: String,
+    val displayPanelKernelVerified: Boolean,
+    val essentialFeatures: List<FeatureCheckItem>,
+)
+
 data class HardwareSnapshot(
     val scannedAtMillis: Long,
     val identity: DeviceIdentity,
+    val deepSpecs: DeepHardwareSpecs,
     val criticalSignals: List<CriticalSignal>,
     val diagnosticItems: List<DiagnosticItem>,
     val battery: BatteryTelemetry,
@@ -131,6 +157,11 @@ enum class ManualTestId(
     val subtitle: String,
     val partFocus: String,
 ) {
+    CPU_GPU_STRESS(
+        title = "CPU & GPU Stress Test",
+        subtitle = "Heavy multi-core + 3D shader load to catch restarts, throttling, or battery sag",
+        partFocus = "SoC / Battery / Thermal",
+    ),
     DISPLAY_UNIFORMITY(
         title = "Display Color & Dead Pixels",
         subtitle = "Spot dead pixels, burn-in, tint, or bleed across 6 solid colors",
@@ -156,15 +187,20 @@ enum class ManualTestId(
         subtitle = "Play Left, Right & Stereo tones to detect rattles or muffled output",
         partFocus = "Speaker / Earpiece",
     ),
+    MICROPHONE_TEST(
+        title = "Microphone & Playback Test",
+        subtitle = "Watch live voice dB meter and record/play back a 4-second test clip",
+        partFocus = "Main Mic / Top Mic",
+    ),
+    CAMERA_VERIFY(
+        title = "All Camera Lenses Live Test",
+        subtitle = "Switch through every detected rear & front camera ID to verify each lens works",
+        partFocus = "Camera Sensors",
+    ),
     VIBRATION_TORCH(
         title = "Haptic Motor & Flash Test",
         subtitle = "Check vibration crispness and rear camera flash response",
         partFocus = "Motor / Flash LED",
-    ),
-    CPU_GPU_STRESS(
-        title = "CPU & GPU Stress Test",
-        subtitle = "Heavy multi-core + 3D shader load to catch restarts, throttling, or battery sag",
-        partFocus = "SoC / Battery / Thermal",
     ),
 }
 

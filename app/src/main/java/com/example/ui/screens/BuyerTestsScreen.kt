@@ -20,8 +20,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
@@ -314,6 +316,8 @@ private fun testIcon(testId: ManualTestId): ImageVector = when (testId) {
     ManualTestId.PROXIMITY_LIGHT -> Icons.Rounded.Sensors
     ManualTestId.BAROMETER_SEAL -> Icons.Rounded.Compress
     ManualTestId.SPEAKER_AUDIO -> Icons.AutoMirrored.Rounded.VolumeUp
+    ManualTestId.MICROPHONE_TEST -> Icons.Rounded.Mic
+    ManualTestId.CAMERA_VERIFY -> Icons.Rounded.CameraAlt
     ManualTestId.VIBRATION_TORCH -> Icons.Rounded.FlashlightOn
     ManualTestId.CPU_GPU_STRESS -> Icons.Rounded.Speed
 }

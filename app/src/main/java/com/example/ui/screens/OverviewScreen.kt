@@ -279,6 +279,70 @@ fun OverviewScreen(
             }
         }
 
+        // 2a. Highlighted CPU & GPU Stress Test Card (immediately visible above the fold)
+        item {
+            val stressResult = manualResults[ManualTestId.CPU_GPU_STRESS] ?: TestResult.UNTESTED
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.medium)
+                    .border(
+                        1.5.dp,
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f),
+                        MaterialTheme.shapes.medium,
+                    )
+                    .clickable { onOpenStressTest() }
+                    .testTag("overview_stress_test_card"),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                shape = MaterialTheme.shapes.medium,
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.secondaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "CPU & GPU Stress Test",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Tap to test restart risk, voltage sag, FPS & heat",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    StatusPill(
+                        label = when (stressResult) {
+                            TestResult.PASS -> "PASS"
+                            TestResult.FAIL -> "ISSUE"
+                            else -> "START"
+                        },
+                        status = when (stressResult) {
+                            TestResult.PASS -> CheckStatus.PASS
+                            TestResult.FAIL -> CheckStatus.ALERT
+                            else -> CheckStatus.INFO
+                        },
+                    )
+                }
+            }
+        }
+
         // 2b. Quick Score Breakdown Strip
         item {
             Row(
@@ -483,69 +547,6 @@ fun OverviewScreen(
                             .clip(RoundedCornerShape(4.dp)),
                         color = if (score.manualFailed > 0) LocalStatusColors.current.alert else LocalStatusColors.current.pass,
                         trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    )
-                }
-            }
-        }
-
-        // 5b. CPU & GPU Stress Test Shortcut Card
-        item {
-            val stressResult = manualResults[ManualTestId.CPU_GPU_STRESS] ?: TestResult.UNTESTED
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
-                    .border(
-                        1.dp,
-                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
-                        MaterialTheme.shapes.medium,
-                    )
-                    .clickable { onOpenStressTest() }
-                    .testTag("overview_stress_test_card"),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.28f),
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.secondaryContainer),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Speed,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "CPU & GPU Stress Test",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            text = "Test heavy load stability, voltage sag, FPS & restart risk",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    StatusPill(
-                        label = when (stressResult) {
-                            TestResult.PASS -> "PASS"
-                            TestResult.FAIL -> "ISSUE"
-                            else -> "TEST"
-                        },
-                        status = when (stressResult) {
-                            TestResult.PASS -> CheckStatus.PASS
-                            TestResult.FAIL -> CheckStatus.ALERT
-                            else -> CheckStatus.INFO
-                        },
                     )
                 }
             }

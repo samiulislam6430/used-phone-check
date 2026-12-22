@@ -107,6 +107,12 @@ fun InteractiveTestOverlay(
             onClose = onClose,
         )
         ManualTestId.SPEAKER_AUDIO -> SpeakerAudioTest(onResult = onResult, onClose = onClose)
+        ManualTestId.MICROPHONE_TEST -> MicrophoneLiveTest(onResult = onResult, onClose = onClose)
+        ManualTestId.CAMERA_VERIFY -> LiveCameraVerifyTest(
+            cameras = snapshot.cameras,
+            onResult = onResult,
+            onClose = onClose,
+        )
         ManualTestId.VIBRATION_TORCH -> VibrationTorchTest(
             hasVibrator = snapshot.hasVibrator,
             hasAmplitude = snapshot.hasAmplitudeVibrator,
@@ -353,14 +359,21 @@ private fun TouchDigitizerTest(
     val rows = 9
     val totalCells = cols * rows
     val touched = remember { mutableStateListOf<Boolean>().apply { repeat(totalCells) { add(false) } } }
+    val trail = remember { mutableStateListOf<Offset>() }
     var maxFingers by remember { mutableIntStateOf(0) }
     var activeFingers by remember { mutableIntStateOf(0) }
+    var currentTouchHz by remember { mutableIntStateOf(0) }
+    var peakTouchHz by remember { mutableIntStateOf(0) }
+    var lastEventMs by remember { mutableStateOf(0L) }
+    var eventCountInWindow by remember { mutableIntStateOf(0) }
+    var windowStartMs by remember { mutableStateOf(0L) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
 
     val cleared = touched.count { it }
     val passColor = LocalStatusColors.current.pass
     val gridColor = MaterialTheme.colorScheme.surfaceContainerHigh
     val borderColor = MaterialTheme.colorScheme.outlineVariant
+    val trailColor = MaterialTheme.colorScheme.primary
 
     fun markAt(pos: Offset) {
         if (boxSize.width <= 0 || boxSize.height <= 0) return
@@ -371,32 +384,49 @@ private fun TouchDigitizerTest(
     }
 
     TestShell(
-        title = "Touch & Multi-Touch",
-        instruction = "Swipe across every tile & touch with multiple fingers ($cleared/$totalCells tiles)",
+        title = "Touch Response & Grid",
+        instruction = "Swipe fast circles to check Hz lag + clear all tiles ($cleared/$totalCells)",
         onClose = onClose,
         onPass = { onResult(TestResult.PASS) },
         onFail = { onResult(TestResult.FAIL) },
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Active fingers: $activeFingers • Peak: $maxFingers",
-                    style = MonoTextStyle.copy(color = MaterialTheme.colorScheme.primary),
-                )
+                Column {
+                    Text(
+                        text = "Touch Rate: $currentTouchHz Hz (Peak: $peakTouchHz Hz)",
+                        style = MonoTextStyle.copy(
+                            color = when {
+                                peakTouchHz >= 110 -> LocalStatusColors.current.pass
+                                peakTouchHz in 50..109 -> LocalStatusColors.current.caution
+                                else -> MaterialTheme.colorScheme.primary
+                            },
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                    Text(
+                        text = "Fingers: $activeFingers (Peak: $maxFingers) • Original panels feel smooth",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 TextButton(
                     onClick = {
                         for (i in touched.indices) touched[i] = false
+                        trail.clear()
                         maxFingers = 0
+                        currentTouchHz = 0
+                        peakTouchHz = 0
                     }
                 ) {
-                    Text("Reset Grid")
+                    Text("Reset")
                 }
             }
 
@@ -413,8 +443,31 @@ private fun TouchDigitizerTest(
                                 val pressed = event.changes.filter { it.pressed }
                                 activeFingers = pressed.size
                                 if (pressed.size > maxFingers) maxFingers = pressed.size
+
+                                if (pressed.isNotEmpty()) {
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (windowStartMs == 0L || now - windowStartMs > 700L) {
+                                        windowStartMs = now
+                                        eventCountInWindow = 0
+                                    }
+                                    val sampleBump = 1 + pressed.sumOf { it.historical.size }
+                                    eventCountInWindow += sampleBump
+                                    val span = (now - windowStartMs).coerceAtLeast(1L)
+                                    if (span >= 120L && lastEventMs != now) {
+                                        val hz = ((eventCountInWindow * 1000L) / span).toInt().coerceIn(0, 600)
+                                        currentTouchHz = hz
+                                        if (hz > peakTouchHz) peakTouchHz = hz
+                                    }
+                                    lastEventMs = now
+                                }
+
                                 pressed.forEach { change ->
                                     markAt(change.position)
+                                    trail.add(change.position)
+                                    if (trail.size > 60) trail.removeAt(0)
+                                    change.historical.forEach { hist ->
+                                        markAt(hist.position)
+                                    }
                                     change.consume()
                                 }
                             }
@@ -429,7 +482,7 @@ private fun TouchDigitizerTest(
                     for (c in 0 until cols) {
                         val isDone = touched[r * cols + c]
                         drawRoundRect(
-                            color = if (isDone) passColor else gridColor,
+                            color = if (isDone) passColor.copy(alpha = 0.85f) else gridColor,
                             topLeft = Offset(c * cellW + pad, r * cellH + pad),
                             size = Size(cellW - pad * 2, cellH - pad * 2),
                             cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
@@ -443,7 +496,24 @@ private fun TouchDigitizerTest(
                         )
                     }
                 }
+                if (trail.size > 1) {
+                    val path = Path()
+                    trail.forEachIndexed { idx, p ->
+                        if (idx == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+                    }
+                    drawPath(
+                        path = path,
+                        color = trailColor.copy(alpha = 0.9f),
+                        style = Stroke(width = 4.dp.toPx()),
+                    )
+                }
             }
+
+            Text(
+                text = "Cheap replaced displays often feel jittery, miss edge tiles, or sample lower (~60 Hz) than original 120–240 Hz panels.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

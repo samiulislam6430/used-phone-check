@@ -55,18 +55,30 @@ object HardwareSubsystemInspector {
         items.addAll(tamper.items)
 
         // Battery items
+        val batteryHealthDisplay = battery.estimatedHealthPercent?.let {
+            "${battery.healthLabel} • ~$it%"
+        } ?: "${battery.healthLabel} (${battery.levelPercent}%)"
+        val batteryHealthStatus = when {
+            battery.healthStatus == CheckStatus.ALERT -> CheckStatus.ALERT
+            battery.estimatedHealthPercent != null && battery.estimatedHealthPercent < 75 -> CheckStatus.ALERT
+            battery.estimatedHealthPercent != null && battery.estimatedHealthPercent < 85 -> CheckStatus.CAUTION
+            else -> battery.healthStatus
+        }
         items.add(
             DiagnosticItem(
                 id = "bat_health",
                 category = PartCategory.BATTERY,
                 label = "Battery Health",
-                value = "${battery.healthLabel} (${battery.levelPercent}%)",
-                status = battery.healthStatus,
+                value = batteryHealthDisplay,
+                status = batteryHealthStatus,
                 detail = buildString {
+                    if (battery.healthSourceLabel != null) {
+                        append("${battery.healthSourceLabel} • ")
+                    }
                     append("${String.format(Locale.US, "%.1f", battery.temperatureCelsius)}°C • ")
                     append("${battery.voltageMv} mV • ${battery.technology}")
                 },
-                buyerTip = "Aftermarket batteries sometimes misreport voltage/temp or overheat quickly. Watch voltage drop under load."
+                buyerTip = "Unlike iPhone, Android restricts exact battery health % on some models. We read fuel-gauge/kernel health when exposed, otherwise estimate from Charge Counter ÷ Design Capacity. Best accuracy is at 90–100% charge."
             )
         )
         if (battery.cycleCount != null) {
@@ -191,26 +203,52 @@ object HardwareSubsystemInspector {
         )
 
         // System identity & features
+        // Deep hardware specs: Processor, RAM Type, Storage Type (UFS/eMMC), Display Panel Type
+        val deepSpecs = DeepSpecInspector.inspect(context, display, sensors, hasVibrator, hasTorch)
+
+        items.add(
+            DiagnosticItem(
+                id = "disp_panel_type",
+                category = PartCategory.DISPLAY,
+                label = "Display Panel Type",
+                value = deepSpecs.displayPanelType,
+                status = if (deepSpecs.displayPanelKernelVerified) CheckStatus.PASS else CheckStatus.INFO,
+                detail = deepSpecs.displayPanelHint,
+                buyerTip = "To catch an AMOLED-to-LCD swap, open the Display Uniformity Test in a dark room and check the Pure Black screen: real OLED emits zero glow, while cheap LCDs glow dark gray."
+            )
+        )
+
         items.add(
             DiagnosticItem(
                 id = "sys_soc",
                 category = PartCategory.SYSTEM,
-                label = "SoC / Platform Board",
-                value = identity.socLabel,
+                label = "Processor / SoC & Cores",
+                value = "${deepSpecs.processorName} (${deepSpecs.coreCount} cores)",
                 status = CheckStatus.INFO,
-                detail = "Board: ${identity.board} • Hardware: ${identity.hardware}",
-                buyerTip = "Cross-check the chipset name against the official retail spec sheet to spot fake clone phones."
+                detail = "Clock: ${deepSpecs.clockSpeedSummary} • ABI: ${deepSpecs.architectureAbi} • Board: ${identity.board}",
+                buyerTip = "Cross-check the chipset name, core count, and max GHz clock against the official model spec sheet to catch clone or board-swapped phones."
             )
         )
         items.add(
             DiagnosticItem(
-                id = "sys_mem_storage",
+                id = "sys_ram_type",
                 category = PartCategory.SYSTEM,
-                label = "RAM & Internal Storage",
-                value = "${formatGb(identity.ramTotalGb)} RAM • ${formatGb(identity.storageTotalGb)} Storage",
+                label = "RAM Capacity & Type",
+                value = "${formatGb(identity.ramTotalGb)} • ${deepSpecs.ramType}",
                 status = CheckStatus.INFO,
-                detail = "Free: ${formatGb(identity.ramAvailableGb)} RAM • ${formatGb(identity.storageAvailableGb)} Storage",
-                buyerTip = "Verify RAM and storage match the box and seller's listing. Fake devices often spoof higher numbers in Settings."
+                detail = "Free now: ${formatGb(identity.ramAvailableGb)} • ${deepSpecs.ramTypeDetail}",
+                buyerTip = "Fake phones often spoof RAM capacity in Settings. Compare real available + total RAM against the official model."
+            )
+        )
+        items.add(
+            DiagnosticItem(
+                id = "sys_storage_type",
+                category = PartCategory.SYSTEM,
+                label = "Storage Capacity & Type",
+                value = "${formatGb(identity.storageTotalGb)} • ${deepSpecs.storageType}",
+                status = CheckStatus.INFO,
+                detail = "Free now: ${formatGb(identity.storageAvailableGb)} • ${deepSpecs.storageTypeDetail}",
+                buyerTip = "UFS (especially UFS 3.1/4.0) is much faster than older eMMC. Verify total size matches the box and listing."
             )
         )
         val hasNfc = pm.hasSystemFeature(PackageManager.FEATURE_NFC)
@@ -269,16 +307,20 @@ object HardwareSubsystemInspector {
             CriticalSignal(
                 id = "sig_battery",
                 title = "Battery",
-                value = battery.healthLabel,
-                subtitle = battery.cycleCount?.let { "$it cycles • ${battery.levelPercent}%" }
-                    ?: "${String.format(Locale.US, "%.1f", battery.temperatureCelsius)}°C • ${battery.voltageMv}mV",
-                status = battery.healthStatus,
+                value = battery.estimatedHealthPercent?.let { "~$it%" } ?: battery.healthLabel,
+                subtitle = when {
+                    battery.estimatedHealthPercent != null -> "${battery.healthLabel} • ${battery.healthSourceLabel ?: "Est."}"
+                    battery.cycleCount != null -> "${battery.cycleCount} cycles • ${battery.levelPercent}%"
+                    else -> "${String.format(Locale.US, "%.1f", battery.temperatureCelsius)}°C • ${battery.voltageMv}mV"
+                },
+                status = batteryHealthStatus,
             ),
         )
 
         return HardwareSnapshot(
             scannedAtMillis = System.currentTimeMillis(),
             identity = identity,
+            deepSpecs = deepSpecs,
             criticalSignals = criticalSignals,
             diagnosticItems = items,
             battery = battery,
@@ -347,18 +389,34 @@ object HardwareSubsystemInspector {
             ?.takeIf { it > 0 && it != Int.MIN_VALUE }
             ?.let { it / 1000 }
 
-        val cycleCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val sysfsCycleCount = readFirstPositiveIntFromSysfs(
+            listOf(
+                "/sys/class/power_supply/battery/cycle_count",
+                "/sys/class/power_supply/battery/battery_cycle",
+                "/sys/class/power_supply/bms/cycle_count",
+            )
+        )
+        val cycleCount = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             intent?.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1)?.takeIf { it >= 0 }
         } else {
             null
-        }
+        }) ?: sysfsCycleCount
 
         val designCapacity = readDesignBatteryCapacityMah(context)
+
+        val healthEstimate = estimateBatteryHealthPercent(
+            levelPercent = percent,
+            chargeCounterMah = chargeCounterMah,
+            designCapacityMah = designCapacity,
+        )
 
         return BatteryTelemetry(
             levelPercent = percent,
             healthLabel = healthLabel,
             healthStatus = healthStatus,
+            estimatedHealthPercent = healthEstimate.percent,
+            healthSourceLabel = healthEstimate.sourceLabel,
+            estimatedFullMah = healthEstimate.fullMah,
             temperatureCelsius = tempRaw / 10f,
             voltageMv = voltage,
             technology = tech,
@@ -369,6 +427,81 @@ object HardwareSubsystemInspector {
             cycleCount = cycleCount,
             designCapacityMah = designCapacity,
         )
+    }
+
+    private data class BatteryHealthEstimate(
+        val percent: Int?,
+        val sourceLabel: String?,
+        val fullMah: Int?,
+    )
+
+    private fun estimateBatteryHealthPercent(
+        levelPercent: Int,
+        chargeCounterMah: Int?,
+        designCapacityMah: Int?,
+    ): BatteryHealthEstimate {
+        // 1. Samsung / OEM fuel gauge exact ASOC health % (if readable)
+        val fgAsoc = readFirstPositiveIntFromSysfs(
+            listOf(
+                "/sys/class/power_supply/battery/fg_asoc",
+                "/sys/class/power_supply/max170xx_battery/fg_asoc",
+            )
+        )
+        if (fgAsoc != null && fgAsoc in 15..105) {
+            val pct = fgAsoc.coerceAtMost(100)
+            val estFull = designCapacityMah?.let { (it * pct) / 100 }
+            return BatteryHealthEstimate(pct, "OEM Fuel Gauge", estFull)
+        }
+
+        // 2. Linux kernel charge_full / charge_full_design ratio (exact when exposed)
+        val fullUah = readFirstPositiveIntFromSysfs(
+            listOf(
+                "/sys/class/power_supply/battery/charge_full",
+                "/sys/class/power_supply/bms/charge_full",
+            )
+        )
+        val designUah = readFirstPositiveIntFromSysfs(
+            listOf(
+                "/sys/class/power_supply/battery/charge_full_design",
+                "/sys/class/power_supply/bms/charge_full_design",
+            )
+        )
+        if (fullUah != null && designUah != null && designUah > 0) {
+            val rawPct = ((fullUah.toDouble() / designUah.toDouble()) * 100.0).roundToInt()
+            if (rawPct in 25..112) {
+                val fullMah = if (fullUah > 50_000) fullUah / 1000 else fullUah
+                return BatteryHealthEstimate(rawPct.coerceAtMost(100), "Kernel Capacity", fullMah)
+            }
+        }
+
+        // 3. Real Android BatteryManager coulomb counter estimate
+        if (chargeCounterMah != null && chargeCounterMah > 0 &&
+            designCapacityMah != null && designCapacityMah > 0 &&
+            levelPercent >= 15
+        ) {
+            val estFullMah = ((chargeCounterMah * 100.0) / levelPercent.toDouble()).roundToInt()
+            val rawPct = ((estFullMah.toDouble() / designCapacityMah.toDouble()) * 100.0).roundToInt()
+            if (rawPct in 35..112) {
+                return BatteryHealthEstimate(
+                    percent = rawPct.coerceAtMost(100),
+                    sourceLabel = "Counter Est.",
+                    fullMah = estFullMah,
+                )
+            }
+        }
+
+        return BatteryHealthEstimate(null, null, null)
+    }
+
+    private fun readFirstPositiveIntFromSysfs(paths: List<String>): Int? {
+        for (path in paths) {
+            val value = runCatching {
+                val file = java.io.File(path)
+                if (file.canRead()) file.readText().trim().toIntOrNull() else null
+            }.getOrNull()
+            if (value != null && value > 0) return value
+        }
+        return null
     }
 
     @SuppressLint("PrivateApi")
