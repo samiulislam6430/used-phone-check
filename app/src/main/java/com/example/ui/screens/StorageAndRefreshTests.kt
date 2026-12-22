@@ -34,6 +34,8 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -45,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -363,13 +366,15 @@ fun RefreshRatePushTestScreen(
     val maxSupportedHz = remember(display) {
         display.supportedRefreshHz.maxOrNull() ?: display.currentRefreshHz
     }
+    val maxHzInt = maxSupportedHz.roundToInt()
 
+    var forceMaxHz by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
     var elapsedSec by remember { mutableIntStateOf(0) }
     val testDurationSec = 10
 
     var activeModeHz by remember { mutableFloatStateOf(display.currentRefreshHz) }
-    var measuredFps by remember { mutableFloatStateOf(0f) }
+    var measuredFps by remember { mutableFloatStateOf(display.currentRefreshHz) }
     var idleHz by remember { mutableFloatStateOf(0f) }
     var touchPeakHz by remember { mutableFloatStateOf(0f) }
     var peakFps by remember { mutableFloatStateOf(0f) }
@@ -384,96 +389,157 @@ fun RefreshRatePushTestScreen(
     val isScrolling = scrollState.isScrollInProgress
     val isActivelyInteracting = isTouching || isScrolling
 
-    // Continuous smooth motion phase driven strictly by real Choreographer frame times
-    var animTimeSec by remember { mutableFloatStateOf(0f) }
-    var lastFrameNanos by remember { mutableLongStateOf(0L) }
-    var windowStartNanos by remember { mutableLongStateOf(0L) }
-    var windowFrames by remember { mutableIntStateOf(0) }
-    var jitterAccumMs by remember { mutableFloatStateOf(0f) }
-    var jitterSamples by remember { mutableIntStateOf(0) }
+    // Live state references so a single leak-proof Choreographer callback sees fresh values
+    val currentTesting by rememberUpdatedState(isTesting)
+    val currentTouching by rememberUpdatedState(isTouching)
+    val currentScrolling by rememberUpdatedState(isScrolling)
+    val currentForceMax by rememberUpdatedState(forceMaxHz)
+    val currentLastTouchMs by rememberUpdatedState(lastTouchAtMs)
 
-    // Request highest physical Display.Mode on Window so Android pushes max Hz
-    DisposableEffect(Unit) {
+    var animTimeSec by remember { mutableFloatStateOf(0f) }
+
+    // Apply preferred display mode ONLY when Force Max Hz or active 10s verification is ON.
+    // In Adaptive mode (default), leave OS free to drop to 60Hz while idle and boost on touch/scroll!
+    DisposableEffect(forceMaxHz, isTesting) {
         val window = activity?.window
         val dm = context.getSystemService(DisplayManager::class.java)
         val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
         val bestMode = disp?.supportedModes?.maxByOrNull { it.refreshRate }
-        val prevAttrs = window?.attributes
-        val prevModeId = prevAttrs?.preferredDisplayModeId ?: 0
-        val prevRate = prevAttrs?.preferredRefreshRate ?: 0f
-
-        if (window != null && bestMode != null) {
+        if (window != null) {
             val lp = window.attributes
-            lp.preferredDisplayModeId = bestMode.modeId
-            lp.preferredRefreshRate = bestMode.refreshRate
+            if ((forceMaxHz || isTesting) && bestMode != null) {
+                lp.preferredDisplayModeId = bestMode.modeId
+                lp.preferredRefreshRate = bestMode.refreshRate
+            } else {
+                lp.preferredDisplayModeId = 0
+                lp.preferredRefreshRate = 0f
+            }
             window.attributes = lp
-            activeModeHz = disp.mode?.refreshRate ?: bestMode.refreshRate
+            activeModeHz = disp?.mode?.refreshRate ?: activeModeHz
         }
         onDispose {
-            if (window != null) {
+            if (window != null && !forceMaxHz && !isTesting) {
                 val lp = window.attributes
-                lp.preferredDisplayModeId = prevModeId
-                lp.preferredRefreshRate = prevRate
+                lp.preferredDisplayModeId = 0
+                lp.preferredRefreshRate = 0f
                 window.attributes = lp
             }
         }
     }
 
-    // Real Choreographer loop measuring compositor Hz every 250ms for snappy floating feedback
-    DisposableEffect(isTesting, isTouching, isScrolling) {
+    // Restore default mode cleanly when leaving screen
+    DisposableEffect(Unit) {
+        onDispose {
+            activity?.window?.let { window ->
+                val lp = window.attributes
+                lp.preferredDisplayModeId = 0
+                lp.preferredRefreshRate = 0f
+                window.attributes = lp
+            }
+        }
+    }
+
+    // SINGLE leak-proof Choreographer callback + DisplayListener!
+    // Uses `isDisposed` guard so removeFrameCallback race can NEVER stack duplicate callbacks.
+    DisposableEffect(Unit) {
         val choreographer = Choreographer.getInstance()
+        val dm = context.getSystemService(DisplayManager::class.java)
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
         val expectedIntervalMs = 1000f / maxSupportedHz.coerceAtLeast(30f)
+        val saneMaxHz = maxOf(maxSupportedHz * 1.06f, 65f)
+
+        var isDisposed = false
+        var localLastFrameNanos = 0L
+        var localWindowStartNanos = 0L
+        var localWindowFrames = 0
+        var localJitterAccumMs = 0f
+        var localJitterSamples = 0
+        var localDropped = 0
+        var wasTesting = false
+
+        val displayListener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (isDisposed || displayId != Display.DEFAULT_DISPLAY) return
+                dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate?.let { modeHz ->
+                    activeModeHz = modeHz
+                }
+            }
+        }
+        dm?.registerDisplayListener(displayListener, mainHandler)
 
         val callback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
-                if (lastFrameNanos != 0L) {
-                    val dtNanos = (frameTimeNanos - lastFrameNanos).coerceAtLeast(1L)
-                    val dtMs = dtNanos / 1_000_000f
-                    animTimeSec += (dtMs / 1000f).coerceAtMost(0.1f)
+                if (isDisposed) return
 
-                    if (isTesting) {
-                        val deltaFromIdeal = abs(dtMs - expectedIntervalMs)
-                        jitterAccumMs += deltaFromIdeal
-                        jitterSamples++
+                // Reset test counters cleanly when a new 10s run starts
+                if (currentTesting && !wasTesting) {
+                    localJitterAccumMs = 0f
+                    localJitterSamples = 0
+                    localDropped = 0
+                }
+                wasTesting = currentTesting
+
+                val dtNanos = if (localLastFrameNanos == 0L) 0L else frameTimeNanos - localLastFrameNanos
+                // Guard against duplicate/zero-delta vsync callbacks on quirky OEM ROMs (< 2.5ms)
+                if (localLastFrameNanos != 0L && dtNanos >= 2_500_000L) {
+                    val dtMs = dtNanos / 1_000_000f
+                    animTimeSec += (dtMs / 1000f).coerceAtMost(0.08f)
+
+                    if (currentTesting) {
+                        localJitterAccumMs += abs(dtMs - expectedIntervalMs)
+                        localJitterSamples++
                         if (dtMs > expectedIntervalMs * 1.55f) {
-                            droppedFrames++
+                            localDropped++
                         }
                     }
-                }
-                lastFrameNanos = frameTimeNanos
 
-                if (windowStartNanos == 0L) {
-                    windowStartNanos = frameTimeNanos
-                }
-                windowFrames++
-                val spanNanos = frameTimeNanos - windowStartNanos
-                if (spanNanos >= 250_000_000L) {
-                    val fps = (windowFrames * 1_000_000_000f) / spanNanos.toFloat()
-                    measuredFps = fps
-                    if (isTesting && fps > peakFps) peakFps = fps
-                    if (isTesting && jitterSamples > 0) {
-                        avgJitterMs = jitterAccumMs / jitterSamples.toFloat()
+                    if (localWindowStartNanos == 0L) {
+                        localWindowStartNanos = frameTimeNanos
+                        localWindowFrames = 0
                     }
-                    val nowMs = android.os.SystemClock.uptimeMillis()
-                    val interactingRecently = isTouching || isScrolling || (nowMs - lastTouchAtMs) < 900L
-                    if (interactingRecently) {
-                        if (fps > touchPeakHz) touchPeakHz = fps
-                    } else if (idleHz == 0f) {
-                        idleHz = fps
-                    } else {
-                        idleHz = (idleHz * 0.7f) + (fps * 0.3f)
+                    localWindowFrames++
+                    val spanNanos = frameTimeNanos - localWindowStartNanos
+                    if (spanNanos >= 350_000_000L) {
+                        val rawFps = (localWindowFrames * 1_000_000_000f) / spanNanos.toFloat()
+                        val fps = rawFps.coerceIn(1f, saneMaxHz)
+                        measuredFps = fps
+                        val liveModeHz = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate
+                        if (liveModeHz != null && liveModeHz > 0f) {
+                            activeModeHz = liveModeHz
+                        }
+                        if (currentTesting) {
+                            if (fps > peakFps) peakFps = fps
+                            droppedFrames = localDropped
+                            if (localJitterSamples > 0) {
+                                avgJitterMs = localJitterAccumMs / localJitterSamples.toFloat()
+                            }
+                        }
+                        val nowMs = android.os.SystemClock.uptimeMillis()
+                        val interactingRecently = currentTouching || currentScrolling ||
+                            (currentLastTouchMs > 0L && (nowMs - currentLastTouchMs) < 900L)
+                        if (interactingRecently) {
+                            if (fps > touchPeakHz) touchPeakHz = fps
+                        } else if (!currentForceMax && !currentTesting) {
+                            idleHz = if (idleHz == 0f) fps else (idleHz * 0.72f) + (fps * 0.28f)
+                        }
+                        localWindowStartNanos = frameTimeNanos
+                        localWindowFrames = 0
                     }
-                    val dm = context.getSystemService(DisplayManager::class.java)
-                    activeModeHz = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate ?: activeModeHz
-                    windowStartNanos = frameTimeNanos
-                    windowFrames = 0
                 }
-                choreographer.postFrameCallback(this)
+                localLastFrameNanos = frameTimeNanos
+
+                if (!isDisposed) {
+                    choreographer.postFrameCallback(this)
+                }
             }
         }
         choreographer.postFrameCallback(callback)
         onDispose {
+            isDisposed = true
             choreographer.removeFrameCallback(callback)
+            dm?.unregisterDisplayListener(displayListener)
         }
     }
 
@@ -485,7 +551,7 @@ fun RefreshRatePushTestScreen(
         }
         isTesting = false
         finished = true
-        val effective = maxOf(peakFps, touchPeakHz, measuredFps)
+        val effective = maxOf(peakFps, touchPeakHz, activeModeHz)
         val passThreshold = if (maxSupportedHz >= 85f) maxSupportedHz * 0.88f else 54f
         val passed = effective >= passThreshold
         autoPassed = passed
@@ -497,17 +563,15 @@ fun RefreshRatePushTestScreen(
         peakFps = 0f
         droppedFrames = 0
         avgJitterMs = 0f
-        jitterAccumMs = 0f
-        jitterSamples = 0
         finished = false
         autoPassed = null
         isTesting = true
     }
 
-    val liveDisplayHz = measuredFps.roundToInt()
+    val liveDisplayHz = measuredFps.roundToInt().coerceIn(0, maxOf((maxSupportedHz * 1.06f).roundToInt(), 65))
     val passThreshold = if (maxSupportedHz >= 85f) maxSupportedHz * 0.88f else 54f
-    val reachedMaxNow = measuredFps >= passThreshold || activeModeHz >= maxSupportedHz - 2f
-    val stuckAt60 = maxSupportedHz >= 85f && maxOf(measuredFps, touchPeakHz) in 45f..66f && touchPeakHz > 0f
+    val reachedMaxNow = measuredFps >= passThreshold || activeModeHz >= maxSupportedHz - 3f
+    val stuckAt60 = maxSupportedHz >= 85f && isActivelyInteracting && maxOf(measuredFps, activeModeHz) in 45f..66f
     val accent = when {
         reachedMaxNow -> LocalStatusColors.current.pass
         stuckAt60 -> LocalStatusColors.current.alert
@@ -554,7 +618,7 @@ fun RefreshRatePushTestScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Live Refresh Rate Tester", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "Touch or scroll below • Max: ${maxSupportedHz.roundToInt()} Hz",
+                            text = "Modes: ${display.supportedRefreshHz.joinToString("/") { "${it.roundToInt()}" }} Hz • Max: $maxHzInt Hz",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -562,6 +626,35 @@ fun RefreshRatePushTestScreen(
                     StatusPill(
                         label = interactionLabel,
                         status = if (isActivelyInteracting) CheckStatus.PASS else CheckStatus.INFO,
+                    )
+                }
+
+                // Mode toggle: Adaptive (real Idle vs Touch/Scroll!) vs Force Max Hz
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = !forceMaxHz,
+                        onClick = { forceMaxHz = false },
+                        label = { Text("Adaptive (Touch/Scroll)") },
+                        modifier = Modifier.weight(1f).testTag("refresh_mode_adaptive"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary,
+                        ),
+                    )
+                    FilterChip(
+                        selected = forceMaxHz,
+                        onClick = { forceMaxHz = true },
+                        label = { Text("Force Max ($maxHzInt Hz)") },
+                        modifier = Modifier.weight(1f).testTag("refresh_mode_force"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary,
+                        ),
                     )
                 }
 
@@ -790,7 +883,7 @@ fun RefreshRatePushTestScreen(
                         modifier = Modifier.padding(top = 4.dp),
                     )
                     Text(
-                        text = "Scroll fast up and down below while watching the big Hz number above jump to 90 / 120 Hz (or stay locked at 60 Hz).",
+                        text = "Scroll fast up and down below while watching the big Hz number above jump to $maxHzInt Hz (or stay locked at 60 Hz).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

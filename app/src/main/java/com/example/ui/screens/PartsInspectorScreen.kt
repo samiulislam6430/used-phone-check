@@ -189,7 +189,7 @@ fun PartsInspectorScreen(
                     Spacer(Modifier.height(4.dp))
                     SectionHeader(
                         title = "Sensor Inventory (${snapshot.sensors.size})",
-                        subtitle = "Check actual vendor names to spot missing or swapped parts",
+                        subtitle = "Vendor names & rated power draw (— means driver omits mA)",
                     )
                 }
                 items(
@@ -542,8 +542,8 @@ private fun BatteryHealthMeterCard(battery: BatteryTelemetry) {
     val pct = battery.estimatedHealthPercent
     val status = when {
         pct == null -> battery.healthStatus
-        pct >= 85 -> CheckStatus.PASS
-        pct >= 75 -> CheckStatus.CAUTION
+        pct >= 80 -> CheckStatus.PASS
+        pct >= 50 -> CheckStatus.CAUTION
         else -> CheckStatus.ALERT
     }
     val accent = statusColor(status)

@@ -60,8 +60,9 @@ object HardwareSubsystemInspector {
         } ?: "${battery.healthLabel} (${battery.levelPercent}%)"
         val batteryHealthStatus = when {
             battery.healthStatus == CheckStatus.ALERT -> CheckStatus.ALERT
-            battery.estimatedHealthPercent != null && battery.estimatedHealthPercent < 75 -> CheckStatus.ALERT
-            battery.estimatedHealthPercent != null && battery.estimatedHealthPercent < 85 -> CheckStatus.CAUTION
+            battery.estimatedHealthPercent != null && battery.estimatedHealthPercent < 50 -> CheckStatus.ALERT
+            battery.estimatedHealthPercent != null && battery.estimatedHealthPercent < 80 -> CheckStatus.CAUTION
+            battery.estimatedHealthPercent != null -> CheckStatus.PASS
             else -> battery.healthStatus
         }
         items.add(
@@ -797,7 +798,11 @@ object HardwareSubsystemInspector {
                 vendor = sensor.vendor.orEmpty().trim().ifBlank { "Unknown vendor" },
                 typeName = friendlySensorType(sensor.type, sensor.stringType),
                 resolution = String.format(Locale.US, "%.4f", sensor.resolution),
-                powerMa = String.format(Locale.US, "%.2f mA", sensor.power),
+                powerMa = if (sensor.power > 0f) {
+                    String.format(Locale.US, "%.2f mA", sensor.power)
+                } else {
+                    "—"
+                },
                 isKeyHardware = sensor.type in keyTypes,
             )
         }.sortedByDescending { it.isKeyHardware }
