@@ -130,6 +130,18 @@ fun InteractiveTestOverlay(
             onResult = onResult,
             onClose = onClose,
         )
+        ManualTestId.STORAGE_SPEED -> StorageSpeedTestScreen(
+            reportedStorageType = snapshot.deepSpecs.storageType,
+            onAutoResult = onAutoResult,
+            onResult = onResult,
+            onClose = onClose,
+        )
+        ManualTestId.REFRESH_RATE_PUSH -> RefreshRatePushTestScreen(
+            display = snapshot.display,
+            onAutoResult = onAutoResult,
+            onResult = onResult,
+            onClose = onClose,
+        )
     }
 }
 

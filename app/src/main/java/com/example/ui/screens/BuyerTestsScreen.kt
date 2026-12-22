@@ -28,7 +28,9 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
@@ -320,4 +322,6 @@ private fun testIcon(testId: ManualTestId): ImageVector = when (testId) {
     ManualTestId.CAMERA_VERIFY -> Icons.Rounded.CameraAlt
     ManualTestId.VIBRATION_TORCH -> Icons.Rounded.FlashlightOn
     ManualTestId.CPU_GPU_STRESS -> Icons.Rounded.Speed
+    ManualTestId.STORAGE_SPEED -> Icons.Rounded.Storage
+    ManualTestId.REFRESH_RATE_PUSH -> Icons.Rounded.Tune
 }

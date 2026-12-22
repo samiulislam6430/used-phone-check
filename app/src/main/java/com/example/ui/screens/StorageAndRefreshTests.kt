@@ -1,0 +1,792 @@
+package com.example.ui.screens
+
+import android.app.Activity
+import android.hardware.display.DisplayManager
+import android.view.Choreographer
+import android.view.Display
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.hardware.StorageBenchPhase
+import com.example.hardware.StorageSpeedResult
+import com.example.hardware.StorageSpeedTester
+import com.example.model.CheckStatus
+import com.example.model.DisplayTelemetry
+import com.example.model.TestResult
+import com.example.ui.components.StatusPill
+import com.example.ui.components.statusColor
+import com.example.ui.theme.LocalStatusColors
+import com.example.ui.theme.MonoTextStyle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+@Composable
+fun StorageSpeedTestScreen(
+    reportedStorageType: String,
+    onAutoResult: (TestResult) -> Unit,
+    onResult: (TestResult) -> Unit,
+    onClose: () -> Unit,
+) {
+    BackHandler { onClose() }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var isRunning by remember { mutableStateOf(false) }
+    var phase by remember { mutableStateOf(StorageBenchPhase.IDLE) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var liveMbps by remember { mutableFloatStateOf(0f) }
+    var result by remember { mutableStateOf<StorageSpeedResult?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun startTest() {
+        if (isRunning) return
+        isRunning = true
+        result = null
+        errorMessage = null
+        progress = 0f
+        liveMbps = 0f
+        phase = StorageBenchPhase.SEQ_WRITE
+        scope.launch {
+            runCatching {
+                StorageSpeedTester.runBenchmark(context) { nextPhase, frac, speed ->
+                    phase = nextPhase
+                    progress = frac.coerceIn(0f, 1f)
+                    liveMbps = speed
+                }
+            }.onSuccess { res ->
+                result = res
+                phase = StorageBenchPhase.DONE
+                progress = 1f
+                isRunning = false
+                onAutoResult(if (res.autoPassed) TestResult.PASS else TestResult.FAIL)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Storage benchmark failed."
+                phase = StorageBenchPhase.IDLE
+                isRunning = false
+            }
+        }
+    }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IconButton(onClick = onClose, modifier = Modifier.testTag("storage_back_button")) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Storage Read / Write Test", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "Detected: $reportedStorageType • Uses temp cache file (auto-deleted)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Hero Live Speed Panel
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), MaterialTheme.shapes.large),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Storage,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            text = if (isRunning) {
+                                String.format(Locale.US, "%.0f MB/s", liveMbps)
+                            } else {
+                                result?.let { "${it.seqWriteMbps.roundToInt()} MB/s" } ?: "Ready"
+                            },
+                            style = MaterialTheme.typography.displaySmall.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            ),
+                        )
+                        Text(
+                            text = if (isRunning) phase.label else result?.estimatedTier ?: "Tap Start to measure real flash speed",
+                            style = MonoTextStyle.copy(color = MaterialTheme.colorScheme.primary),
+                        )
+                        if (isRunning || progress > 0f) {
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            )
+                        }
+                    }
+                }
+
+                errorMessage?.let { msg ->
+                    Surface(
+                        color = LocalStatusColors.current.alertContainer,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = msg,
+                            color = LocalStatusColors.current.alert,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = { startTest() },
+                    enabled = !isRunning,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("storage_start_button"),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when {
+                            isRunning -> "Running ${phase.label}..."
+                            result != null -> "Run Speed Test Again"
+                            else -> "Start Storage Speed Test"
+                        }
+                    )
+                }
+
+                result?.let { res ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MetricBox(
+                            label = "Seq Write (fsync)",
+                            value = String.format(Locale.US, "%.0f MB/s", res.seqWriteMbps),
+                            sub = "Real flash commit",
+                            accent = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricBox(
+                            label = "Seq Read",
+                            value = String.format(Locale.US, "%.0f MB/s", res.seqReadMbps),
+                            sub = "May include OS cache",
+                            accent = LocalStatusColors.current.pass,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MetricBox(
+                            label = "Random 4KB Write",
+                            value = String.format(Locale.US, "%.1f MB/s", res.randWriteMbps),
+                            sub = "${res.randWriteIops} IOPS",
+                            accent = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricBox(
+                            label = "Random 4KB Read",
+                            value = String.format(Locale.US, "%.1f MB/s", res.randReadMbps),
+                            sub = "${res.randReadIops} IOPS",
+                            accent = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    val vStatus = if (res.autoPassed) CheckStatus.PASS else CheckStatus.ALERT
+                    val vColor = statusColor(vStatus)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.5.dp, vColor.copy(alpha = 0.6f), MaterialTheme.shapes.medium)
+                            .testTag("storage_result_card"),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StatusPill(
+                                    label = if (res.autoPassed) "AUTO-RECORDED: PASS" else "AUTO-RECORDED: ISSUE",
+                                    status = vStatus,
+                                )
+                                StatusPill(label = res.estimatedTier, status = CheckStatus.INFO)
+                            }
+                            Text(
+                                text = res.verdictTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = vColor,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                            Text(
+                                text = res.verdictReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Reference fsync Write guide: <145 MB/s ≈ eMMC 5.1 • 145–380 MB/s ≈ UFS 2.0/2.1 • 380–850 MB/s ≈ UFS 2.2/3.0 • 850–1700 MB/s ≈ UFS 3.1 • >1700 MB/s ≈ UFS 4.0.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } ?: run {
+                    Text(
+                        text = "Tip: Write tests call fsync() so Android flushes data straight to NAND flash instead of RAM cache. Real sequential write speed is the best clue to tell eMMC 5.1 apart from UFS 2.x / 3.x / 4.0.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            SimplePassFailBar(
+                onPass = { onResult(TestResult.PASS) },
+                onFail = { onResult(TestResult.FAIL) },
+            )
+        }
+    }
+}
+
+@Composable
+fun RefreshRatePushTestScreen(
+    display: DisplayTelemetry,
+    onAutoResult: (TestResult) -> Unit,
+    onResult: (TestResult) -> Unit,
+    onClose: () -> Unit,
+) {
+    BackHandler { onClose() }
+    val context = LocalContext.current
+    val activity = context as? Activity
+
+    val maxSupportedHz = remember(display) {
+        display.supportedRefreshHz.maxOrNull() ?: display.currentRefreshHz
+    }
+
+    var isTesting by remember { mutableStateOf(false) }
+    var elapsedSec by remember { mutableIntStateOf(0) }
+    val testDurationSec = 10
+
+    var activeModeHz by remember { mutableFloatStateOf(display.currentRefreshHz) }
+    var measuredFps by remember { mutableFloatStateOf(0f) }
+    var peakFps by remember { mutableFloatStateOf(0f) }
+    var droppedFrames by remember { mutableIntStateOf(0) }
+    var avgJitterMs by remember { mutableFloatStateOf(0f) }
+    var finished by remember { mutableStateOf(false) }
+    var autoPassed by remember { mutableStateOf<Boolean?>(null) }
+
+    // Continuous smooth motion phase driven strictly by real Choreographer frame times
+    var animTimeSec by remember { mutableFloatStateOf(0f) }
+    var lastFrameNanos by remember { mutableLongStateOf(0L) }
+    var windowStartNanos by remember { mutableLongStateOf(0L) }
+    var windowFrames by remember { mutableIntStateOf(0) }
+    var jitterAccumMs by remember { mutableFloatStateOf(0f) }
+    var jitterSamples by remember { mutableIntStateOf(0) }
+
+    // Request highest physical Display.Mode on Window so Android pushes max Hz
+    DisposableEffect(Unit) {
+        val window = activity?.window
+        val dm = context.getSystemService(DisplayManager::class.java)
+        val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val bestMode = disp?.supportedModes?.maxByOrNull { it.refreshRate }
+        val prevAttrs = window?.attributes
+        val prevModeId = prevAttrs?.preferredDisplayModeId ?: 0
+        val prevRate = prevAttrs?.preferredRefreshRate ?: 0f
+
+        if (window != null && bestMode != null) {
+            val lp = window.attributes
+            lp.preferredDisplayModeId = bestMode.modeId
+            lp.preferredRefreshRate = bestMode.refreshRate
+            window.attributes = lp
+            activeModeHz = disp.mode?.refreshRate ?: bestMode.refreshRate
+        }
+        onDispose {
+            if (window != null) {
+                val lp = window.attributes
+                lp.preferredDisplayModeId = prevModeId
+                lp.preferredRefreshRate = prevRate
+                window.attributes = lp
+            }
+        }
+    }
+
+    // Real Choreographer loop measuring actual compositor frame rate and frame drops
+    DisposableEffect(isTesting) {
+        val choreographer = Choreographer.getInstance()
+        val expectedIntervalMs = 1000f / maxSupportedHz.coerceAtLeast(30f)
+
+        val callback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (lastFrameNanos != 0L) {
+                    val dtNanos = (frameTimeNanos - lastFrameNanos).coerceAtLeast(1L)
+                    val dtMs = dtNanos / 1_000_000f
+                    animTimeSec += (dtMs / 1000f).coerceAtMost(0.1f)
+
+                    if (isTesting) {
+                        val deltaFromIdeal = abs(dtMs - expectedIntervalMs)
+                        jitterAccumMs += deltaFromIdeal
+                        jitterSamples++
+                        if (dtMs > expectedIntervalMs * 1.55f) {
+                            droppedFrames++
+                        }
+                    }
+                }
+                lastFrameNanos = frameTimeNanos
+
+                if (windowStartNanos == 0L) {
+                    windowStartNanos = frameTimeNanos
+                }
+                windowFrames++
+                val spanNanos = frameTimeNanos - windowStartNanos
+                if (spanNanos >= 400_000_000L) {
+                    val fps = (windowFrames * 1_000_000_000f) / spanNanos.toFloat()
+                    measuredFps = fps
+                    if (isTesting && fps > peakFps) peakFps = fps
+                    if (isTesting && jitterSamples > 0) {
+                        avgJitterMs = jitterAccumMs / jitterSamples.toFloat()
+                    }
+                    val dm = context.getSystemService(DisplayManager::class.java)
+                    activeModeHz = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate ?: activeModeHz
+                    windowStartNanos = frameTimeNanos
+                    windowFrames = 0
+                }
+                choreographer.postFrameCallback(this)
+            }
+        }
+        choreographer.postFrameCallback(callback)
+        onDispose {
+            choreographer.removeFrameCallback(callback)
+        }
+    }
+
+    LaunchedEffect(isTesting) {
+        if (!isTesting) return@LaunchedEffect
+        for (sec in 1..testDurationSec) {
+            delay(1000L)
+            elapsedSec = sec
+        }
+        isTesting = false
+        finished = true
+        val effective = maxOf(peakFps, measuredFps)
+        val passThreshold = if (maxSupportedHz >= 85f) maxSupportedHz * 0.88f else 54f
+        val passed = effective >= passThreshold
+        autoPassed = passed
+        onAutoResult(if (passed) TestResult.PASS else TestResult.FAIL)
+    }
+
+    fun startRun() {
+        elapsedSec = 0
+        peakFps = 0f
+        droppedFrames = 0
+        avgJitterMs = 0f
+        jitterAccumMs = 0f
+        jitterSamples = 0
+        finished = false
+        autoPassed = null
+        isTesting = true
+    }
+
+    val reachedMax = maxOf(peakFps, measuredFps) >= (if (maxSupportedHz >= 85f) maxSupportedHz * 0.88f else 54f)
+    val accent = if (reachedMax) LocalStatusColors.current.pass else LocalStatusColors.current.caution
+
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IconButton(onClick = onClose, modifier = Modifier.testTag("refresh_back_button")) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Max Refresh Rate Push Test", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "Supported: ${display.supportedRefreshHz.joinToString(", ") { "${it.roundToInt()}Hz" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                StatusPill(
+                    label = "${measuredFps.roundToInt()} Hz",
+                    status = if (reachedMax) CheckStatus.PASS else CheckStatus.CAUTION,
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Real-time TestUFO-style motion smoothness canvas
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(190.dp)
+                        .clip(MaterialTheme.shapes.large)
+                        .background(Color(0xFF0A0F14))
+                        .border(1.dp, accent.copy(alpha = 0.6f), MaterialTheme.shapes.large),
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val lanes = 3
+                        val laneH = size.height / lanes
+                        val speeds = floatArrayOf(0.55f, 1.0f, 1.65f)
+                        val colors = listOf(Color(0xFF38BDF8), Color(0xFF10B981), Color(0xFFF59E0B))
+                        for (i in 0 until lanes) {
+                            val cy = laneH * i + laneH / 2f
+                            drawLine(
+                                color = Color.White.copy(alpha = 0.1f),
+                                start = Offset(0f, laneH * (i + 1)),
+                                end = Offset(size.width, laneH * (i + 1)),
+                                strokeWidth = 1.dp.toPx(),
+                            )
+                            val travel = size.width + 64.dp.toPx()
+                            val x = ((animTimeSec * 220f * speeds[i]) % travel) - 32.dp.toPx()
+                            drawRoundRect(
+                                color = colors[i],
+                                topLeft = Offset(x, cy - 16.dp.toPx()),
+                                size = Size(44.dp.toPx(), 32.dp.toPx()),
+                                cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter)
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.Black.copy(alpha = 0.6f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "MODE: ${activeModeHz.roundToInt()} Hz / MAX ${maxSupportedHz.roundToInt()} Hz",
+                                style = MonoTextStyle.copy(color = Color.White),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.Black.copy(alpha = 0.6f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "%.1f FPS", measuredFps),
+                                style = MonoTextStyle.copy(color = accent, fontWeight = FontWeight.Bold),
+                            )
+                        }
+                    }
+                }
+
+                if (isTesting) {
+                    LinearProgressIndicator(
+                        progress = { elapsedSec.toFloat() / testDurationSec.toFloat() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = accent,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                }
+
+                Button(
+                    onClick = { startRun() },
+                    enabled = !isTesting,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("refresh_start_button"),
+                ) {
+                    Icon(Icons.Rounded.Speed, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when {
+                            isTesting -> "Measuring Max Hz (${testDurationSec - elapsedSec}s left)..."
+                            finished -> "Test Again (10s)"
+                            else -> "Run 10s Max Hz Verification"
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    MetricBox(
+                        label = "Peak Achieved",
+                        value = "${maxOf(peakFps, measuredFps).roundToInt()} Hz",
+                        sub = "Target ${maxSupportedHz.roundToInt()} Hz",
+                        accent = accent,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricBox(
+                        label = "Active Display Mode",
+                        value = "${activeModeHz.roundToInt()} Hz",
+                        sub = "Window requested max",
+                        accent = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    MetricBox(
+                        label = "Frame Drops",
+                        value = "$droppedFrames",
+                        sub = "During active test",
+                        accent = if (droppedFrames > 15) LocalStatusColors.current.caution else LocalStatusColors.current.pass,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricBox(
+                        label = "Frame Jitter",
+                        value = String.format(Locale.US, "%.2f ms", avgJitterMs),
+                        sub = "Ideal ${String.format(Locale.US, "%.1f", 1000f / maxSupportedHz.coerceAtLeast(30f))} ms/frame",
+                        accent = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                if (finished && autoPassed != null) {
+                    val passed = autoPassed == true
+                    val vStatus = if (passed) CheckStatus.PASS else CheckStatus.CAUTION
+                    val vColor = statusColor(vStatus)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.5.dp, vColor.copy(alpha = 0.6f), MaterialTheme.shapes.medium)
+                            .testTag("refresh_result_card"),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StatusPill(
+                                label = if (passed) "AUTO-RECORDED: PASS" else "AUTO-RECORDED: CAPPED / ISSUE",
+                                status = vStatus,
+                            )
+                            Text(
+                                text = if (passed) {
+                                    "Screen pushed ${maxOf(peakFps, measuredFps).roundToInt()} Hz smoothly!"
+                                } else {
+                                    "Could not hold ${maxSupportedHz.roundToInt()} Hz (capped near ${maxOf(peakFps, measuredFps).roundToInt()} Hz)"
+                                },
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = vColor,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                            Text(
+                                text = if (passed) {
+                                    "The display driver unlocked and sustained its highest refresh rate mode with low jitter."
+                                } else {
+                                    "Check Settings → Display → Refresh Rate and disable Battery Saver. If a 90/120Hz phone still stays locked at 60Hz, it may have a cheap aftermarket LCD replacement."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Tip: Watch the 3 moving blocks—at true 90/120Hz they glide smoothly with almost zero ghosting. Note that Battery Saver or 'Standard 60Hz' in Display Settings caps refresh rate.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            SimplePassFailBar(
+                onPass = { onResult(TestResult.PASS) },
+                onFail = { onResult(TestResult.FAIL) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MetricBox(
+    label: String,
+    value: String,
+    sub: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+                maxLines = 1,
+            )
+            Text(
+                text = sub,
+                style = MonoTextStyle.copy(color = accent),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SimplePassFailBar(
+    onPass: () -> Unit,
+    onFail: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        OutlinedButton(
+            onClick = onFail,
+            modifier = Modifier.weight(1f).height(50.dp),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = LocalStatusColors.current.alert),
+        ) {
+            Icon(Icons.Rounded.Cancel, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.action_fail))
+        }
+        Button(
+            onClick = onPass,
+            modifier = Modifier.weight(1f).height(50.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = LocalStatusColors.current.pass, contentColor = Color.White),
+        ) {
+            Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.action_pass))
+        }
+    }
+}

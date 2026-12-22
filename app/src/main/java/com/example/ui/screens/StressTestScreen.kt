@@ -469,10 +469,10 @@ fun StressTestScreen(
                         ) {
                             Text(
                                 text = when {
-                                    runState == StressRunState.RUNNING && selectedMode == StressMode.CPU_ONLY -> "GPU: Idle (CPU + RAM)"
-                                    runState == StressRunState.RUNNING && isLowRamDevice -> "GPU SHADER: ADAPTIVE (24x)"
-                                    runState == StressRunState.RUNNING -> "GPU SHADER: EXTREME (42x)"
-                                    else -> "GPU SHADER: STANDBY"
+                                    runState == StressRunState.RUNNING && selectedMode == StressMode.CPU_ONLY -> "GPU: Idle (CPU + RAM Burn)"
+                                    runState == StressRunState.RUNNING && isLowRamDevice -> "GPU FBO: 640² (32x)"
+                                    runState == StressRunState.RUNNING -> "GPU FBO: 1280²×2 (64x)"
+                                    else -> "GPU FBO: STANDBY"
                                 },
                                 style = MonoTextStyle.copy(color = Color(0xFFC2EBFF)),
                             )
@@ -502,8 +502,9 @@ fun StressTestScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        val drawText = latest?.powerDrawMa?.let { " • ${it} mA" } ?: ""
                         Text(
-                            text = "Thermal: ${latest?.thermalLabel ?: "—"}",
+                            text = "Thermal: ${latest?.thermalLabel ?: "—"}$drawText",
                             style = MonoTextStyle.copy(color = Color.White),
                         )
                         Text(
@@ -550,14 +551,16 @@ fun StressTestScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             StressDuration.entries.forEach { dur ->
                                 FilterChip(
                                     selected = selectedDuration == dur,
                                     onClick = { selectedDuration = dur },
-                                    label = { Text(dur.label) },
+                                    label = { Text(dur.label, maxLines = 1) },
                                     modifier = Modifier.testTag("stress_dur_${dur.seconds}"),
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -732,7 +735,7 @@ fun StressTestScreen(
                     )
                 } else if (runState == StressRunState.IDLE) {
                     Text(
-                        text = "Tip: Heavy mode runs 12×12 matrix math, SHA-256 hashing, streaming RAM copy, and a 42× volumetric OpenGL shader. If the phone stays cool, avoids restart, and keeps ≥70% stability with <280 mV sag, it auto-marks PASS. Unplug charger for an accurate voltage-sag check.",
+                        text = "Tip: Heat Soak mode runs full-priority big-core 24×24 FP64 matrix math, SHA-256/512 hashing, 8 MB RAM burn, and 2× 1280×1280 offscreen FBO 64-iteration OpenGL passes per frame. Run 3–5 min unplugged to truly warm the phone, expose throttling, and catch weak batteries.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

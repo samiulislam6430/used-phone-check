@@ -572,14 +572,35 @@ object HardwareSubsystemInspector {
 
     private fun inspectCameras(context: Context): List<CameraSpec> {
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return emptyList()
-        val discovered = linkedMapOf<String, CameraSpec>()
+
+        data class RawCamMeta(
+            val id: String,
+            val isHiddenProbe: Boolean,
+            val parentLogicalId: String?,
+            val facingGroup: String,
+            val mpValue: Double,
+            val mpText: String,
+            val sensorMm: String,
+            val focalVal: Float?,
+            val focalStr: String,
+            val apertureVal: Float?,
+            val apertureStr: String,
+            val equiv35: Float?,
+            val hwLevel: String,
+            val hasOis: Boolean,
+            val hasFlash: Boolean,
+            val supportsRaw: Boolean,
+            val physicalIds: List<String>,
+        )
+
+        val rawMap = linkedMapOf<String, RawCamMeta>()
 
         fun parseCameraId(id: String, isHiddenProbe: Boolean, parentLogicalId: String? = null) {
-            if (discovered.containsKey(id)) return
+            if (rawMap.containsKey(id)) return
             runCatching {
                 val chars = cm.getCameraCharacteristics(id)
                 val facingInt = chars.get(CameraCharacteristics.LENS_FACING) ?: return
-                val facing = when (facingInt) {
+                val facingGroup = when (facingInt) {
                     CameraCharacteristics.LENS_FACING_BACK -> "Rear"
                     CameraCharacteristics.LENS_FACING_FRONT -> "Front"
                     CameraCharacteristics.LENS_FACING_EXTERNAL -> "External"
@@ -591,7 +612,7 @@ object HardwareSubsystemInspector {
                 } else {
                     0.0
                 }
-                val mp = if (mpValue > 0.0) {
+                val mpText = if (mpValue > 0.0) {
                     if (mpValue >= 10.0) String.format(Locale.US, "%.0f MP", mpValue)
                     else String.format(Locale.US, "%.1f MP", mpValue)
                 } else {
@@ -603,31 +624,16 @@ object HardwareSubsystemInspector {
                 } else {
                     "—"
                 }
-                val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
-                val focalStr = focal?.let { String.format(Locale.US, "%.2f mm", it) } ?: "—"
-                val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
-                val apertureStr = apertures?.firstOrNull()?.let { String.format(Locale.US, "f/%.2f", it) } ?: "—"
+                val focalVal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                val focalStr = focalVal?.let { String.format(Locale.US, "%.2f mm", it) } ?: "—"
+                val apertureVal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+                val apertureStr = apertureVal?.let { String.format(Locale.US, "f/%.2f", it) } ?: "—"
 
-                // Compute approximate 35mm equivalent focal length for smart lens role labeling
-                val equiv35 = if (focal != null && physSize != null && physSize.width > 0f && physSize.height > 0f) {
+                val equiv35 = if (focalVal != null && physSize != null && physSize.width > 0f && physSize.height > 0f) {
                     val sensorDiag = sqrt((physSize.width * physSize.width + physSize.height * physSize.height).toDouble())
-                    (focal * (43.27 / sensorDiag)).toFloat()
+                    (focalVal * (43.27 / sensorDiag)).toFloat()
                 } else {
                     null
-                }
-                val roleLabel = when {
-                    facing == "Front" -> "Front Selfie"
-                    mpValue in 0.1..2.8 -> "Macro / Depth"
-                    equiv35 != null && equiv35 < 19.5f -> "Ultrawide"
-                    equiv35 != null && equiv35 > 45f -> "Telephoto"
-                    mpValue in 3.0..10.0 && parentLogicalId != null -> "Aux / Ultrawide"
-                    isHiddenProbe -> "Rear Aux"
-                    else -> "Rear Main"
-                }
-                val facingDisplay = when {
-                    parentLogicalId != null -> "$roleLabel (via ID $parentLogicalId)"
-                    isHiddenProbe -> "$roleLabel (OEM Aux)"
-                    else -> roleLabel
                 }
 
                 val hwLevel = when (chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
@@ -649,21 +655,26 @@ object HardwareSubsystemInspector {
                     emptyList()
                 }
 
-                discovered[id] = CameraSpec(
+                rawMap[id] = RawCamMeta(
                     id = id,
-                    facing = facingDisplay,
-                    megapixels = mp,
-                    sensorSizeMm = sensorMm,
-                    focalLengthMm = focalStr,
-                    aperture = apertureStr,
-                    hardwareLevel = hwLevel,
+                    isHiddenProbe = isHiddenProbe,
+                    parentLogicalId = parentLogicalId,
+                    facingGroup = facingGroup,
+                    mpValue = mpValue,
+                    mpText = mpText,
+                    sensorMm = sensorMm,
+                    focalVal = focalVal,
+                    focalStr = focalStr,
+                    apertureVal = apertureVal,
+                    apertureStr = apertureStr,
+                    equiv35 = equiv35,
+                    hwLevel = hwLevel,
                     hasOis = hasOis,
                     hasFlash = hasFlash,
                     supportsRaw = supportsRaw,
                     physicalIds = physicalIds,
                 )
 
-                // Also inspect every physical sub-camera nested inside a logical multi-camera!
                 physicalIds.forEach { physId ->
                     parseCameraId(physId, isHiddenProbe = false, parentLogicalId = id)
                 }
@@ -676,16 +687,98 @@ object HardwareSubsystemInspector {
         }
 
         // 2. Safely probe common OEM-hidden auxiliary IDs (Xiaomi/Redmi/Poco, Oppo/Realme, Samsung)
-        // Note: On MIUI/HyperOS devices (like Redmi 10 2022), Ultrawide/Macro/Depth are often hidden
-        // outside cameraIdList from third-party apps.
         val auxCandidates = listOf("2", "3", "4", "5", "6", "7", "20", "21", "22", "23", "50", "51", "60", "61", "62")
         auxCandidates.forEach { candidate ->
-            if (!discovered.containsKey(candidate)) {
+            if (!rawMap.containsKey(candidate)) {
                 parseCameraId(candidate, isHiddenProbe = true)
             }
         }
 
-        return discovered.values.toList()
+        // 3. Deduplicate OEM aliases & virtual/multi-cam wrappers sharing the exact same physical sensor.
+        // Prioritize public IDs (isHiddenProbe == false) and lower numeric IDs (usually main/real lenses).
+        val sortedCandidates = rawMap.values.sortedWith(
+            compareBy<RawCamMeta>(
+                { it.isHiddenProbe },
+                { it.parentLogicalId != null },
+                { it.id.toIntOrNull() ?: 999 },
+            )
+        )
+
+        val uniqueList = mutableListOf<RawCamMeta>()
+        for (cand in sortedCandidates) {
+            val isDuplicate = uniqueList.any { existing ->
+                if (existing.facingGroup != cand.facingGroup) return@any false
+                val mpDiff = kotlin.math.abs(existing.mpValue - cand.mpValue)
+                val sameSensorSize = existing.sensorMm != "—" && existing.sensorMm == cand.sensorMm
+                val sameFocal = existing.focalVal != null && cand.focalVal != null &&
+                    kotlin.math.abs(existing.focalVal - cand.focalVal) < 0.25f
+                val sameAperture = existing.apertureVal != null && cand.apertureVal != null &&
+                    kotlin.math.abs(existing.apertureVal - cand.apertureVal) < 0.08f
+                val sameEquiv = existing.equiv35 != null && cand.equiv35 != null &&
+                    kotlin.math.abs(existing.equiv35 - cand.equiv35) < 3.0f
+
+                when {
+                    // Exact hardware clone (common with logical/virtual IDs like MIUI ID 20/21 or physical alias)
+                    mpDiff <= 1.2 && sameSensorSize && sameFocal && sameAperture -> true
+                    // Hidden probe with same high-MP count (e.g. duplicate 48/50/64/108MP) and same/close focal length or aperture
+                    cand.isHiddenProbe && cand.mpValue >= 16.0 && mpDiff <= 2.0 && (sameFocal || sameEquiv || sameAperture) -> true
+                    // Hidden probe matching exact existing resolution + aperture + close focal length
+                    cand.isHiddenProbe && mpDiff <= 0.6 && sameAperture && sameEquiv -> true
+                    // Nested physical camera identical to its parent logical wrapper
+                    cand.parentLogicalId == existing.id && mpDiff <= 1.2 && (sameFocal || sameSensorSize) -> true
+                    else -> false
+                }
+            }
+            if (!isDuplicate) {
+                uniqueList.add(cand)
+            }
+        }
+
+        // Determine Rear Main reference (highest MP public rear camera, or first rear) for accurate ultrawide labeling
+        val rearMain = uniqueList
+            .filter { it.facingGroup == "Rear" && !it.isHiddenProbe }
+            .maxByOrNull { it.mpValue }
+            ?: uniqueList.firstOrNull { it.facingGroup == "Rear" }
+
+        return uniqueList.map { cam ->
+            val isMainRear = rearMain != null && cam.id == rearMain.id
+            val mainEquiv = rearMain?.equiv35
+            val genuinelyWiderThanMain = cam.equiv35 != null && (
+                (cam.equiv35 < 18.0f && (mainEquiv == null || cam.equiv35 < mainEquiv - 4.0f)) ||
+                    (cam.mpValue in 4.0..16.5 && cam.equiv35 < 19.5f)
+                )
+            val roleLabel = when {
+                cam.facingGroup == "Front" -> "Front Selfie"
+                isMainRear -> "Rear Main"
+                cam.mpValue in 0.1..2.8 -> "Macro / Depth"
+                cam.mpValue >= 20.0 && genuinelyWiderThanMain -> "Ultrawide"
+                cam.mpValue >= 20.0 -> "Rear Main Alt"
+                genuinelyWiderThanMain -> "Ultrawide"
+                cam.equiv35 != null && cam.equiv35 > 45f -> "Telephoto"
+                cam.mpValue in 3.0..12.5 && (cam.parentLogicalId != null || cam.isHiddenProbe) -> "Rear Ultrawide / Aux"
+                cam.isHiddenProbe -> "Rear Aux"
+                else -> "Rear Main"
+            }
+            val facingDisplay = when {
+                cam.parentLogicalId != null -> "$roleLabel (via ID ${cam.parentLogicalId})"
+                cam.isHiddenProbe -> "$roleLabel (OEM Aux)"
+                else -> roleLabel
+            }
+
+            CameraSpec(
+                id = cam.id,
+                facing = facingDisplay,
+                megapixels = cam.mpText,
+                sensorSizeMm = cam.sensorMm,
+                focalLengthMm = cam.focalStr,
+                aperture = cam.apertureStr,
+                hardwareLevel = cam.hwLevel,
+                hasOis = cam.hasOis,
+                hasFlash = cam.hasFlash,
+                supportsRaw = cam.supportsRaw,
+                physicalIds = cam.physicalIds,
+            )
+        }
     }
 
     private fun inspectSensors(context: Context): List<SensorSpec> {

@@ -8,20 +8,22 @@ import android.os.SystemClock
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 enum class StressMode(val label: String) {
-    COMBINED("CPU + GPU + RAM"),
-    CPU_ONLY("CPU + RAM"),
-    GPU_ONLY("GPU Extreme"),
+    COMBINED("AnTuTu Heat Soak"),
+    CPU_ONLY("CPU + RAM Burn"),
+    GPU_ONLY("GPU FBO Extreme"),
 }
 
 enum class StressDuration(val seconds: Int, val label: String) {
-    QUICK(30, "30s"),
-    STANDARD(60, "60s"),
-    HEAVY(120, "120s"),
+    SHORT(60, "1 min"),
+    STANDARD(180, "3 min"),
+    HEAVY(300, "5 min"),
+    EXTREME(600, "10 min"),
 }
 
 data class StressSample(
@@ -32,6 +34,7 @@ data class StressSample(
     val batteryTempC: Float,
     val voltageMv: Int,
     val currentUa: Int?,
+    val powerDrawMa: Int?,
     val thermalLabel: String,
     val isThermalHigh: Boolean,
     val availableRamMb: Long,
@@ -89,7 +92,7 @@ object StressCrashGuard {
         if (!prefs.getBoolean(KEY_ACTIVE, false)) return null
         val startedAt = prefs.getLong(KEY_STARTED_AT, 0L)
         val mode = prefs.getString(KEY_MODE, StressMode.COMBINED.label) ?: StressMode.COMBINED.label
-        val duration = prefs.getInt(KEY_DURATION, 60)
+        val duration = prefs.getInt(KEY_DURATION, 180)
         return if (startedAt > 0L) {
             StressCrashMarker(startedAt, mode, duration)
         } else {
@@ -99,10 +102,10 @@ object StressCrashGuard {
 }
 
 /**
- * Heavy multi-core SoC & memory benchmark runner:
- * - Stage 1: 12x12 floating-point matrix multiplication
- * - Stage 2: SHA-256 integer/crypto hashing
- * - Stage 3: Streaming RAM copy bandwidth stress (2 MB buffer per worker)
+ * Heavy multi-core SoC & memory heat-soak runner:
+ * - Stage 1: 24x24 FP64 matrix multiply (pushes big performance cores & L1/L2 caches)
+ * - Stage 2: 160 trig/sqrt ops + SHA-256 & SHA-512 crypto rounds
+ * - Stage 3: Streaming 8 MB RAM copy + strided pointer-chase bus saturation (2 MB on low-RAM phones)
  */
 class CpuStressRunner {
     private val running = AtomicBoolean(false)
@@ -130,30 +133,33 @@ class CpuStressRunner {
         lastBytesSnapshot = 0L
 
         val threadCount = loadThreads.coerceIn(1, 16)
-        // Smaller RAM buffer on low-RAM phones to avoid OOM while still stressing cache/RAM
-        val bufferSizeBytes = if (isLowRamDevice) 512 * 1024 else 2 * 1024 * 1024
+        val bufferSizeBytes = if (isLowRamDevice) 2 * 1024 * 1024 else 8 * 1024 * 1024
+        val memChunk = if (isLowRamDevice) 256 * 1024 else 1024 * 1024
+        // Shared DRAM footprint avoids OutOfMemoryError on 3GB/4GB phones while thrashing L3/RAM bus
+        val sharedMemSrc = ByteArray(bufferSizeBytes) { (it * 31 xor 0x5A).toByte() }
         threads.clear()
 
         for (workerId in 0 until threadCount) {
             val thread = Thread({
-                val digest = MessageDigest.getInstance("SHA-256")
+                val sha256 = MessageDigest.getInstance("SHA-256")
+                val sha512 = MessageDigest.getInstance("SHA-512")
                 val input = ByteArray(128) { (it + workerId * 17).toByte() }
-                val matSize = 12
+
+                val matSize = 24
                 val a = DoubleArray(matSize * matSize) { (it + workerId + 1) * 0.013 }
                 val b = DoubleArray(matSize * matSize) { (it * 3 + workerId + 2) * 0.007 }
                 val c = DoubleArray(matSize * matSize)
 
-                val memSrc = ByteArray(bufferSizeBytes) { (it xor workerId).toByte() }
-                val memDst = ByteArray(bufferSizeBytes)
-                val memChunk = if (isLowRamDevice) 128 * 1024 else 512 * 1024
-                var memOffset = 0
+                val memDst = ByteArray(memChunk)
+                var memOffset = (workerId * memChunk) % bufferSizeBytes
+                var chaseIdx = (workerId * 97) % (bufferSizeBytes - 1)
 
                 var acc = 1.0001 + workerId * 0.17
                 var localOps = 0L
                 var localBytes = 0L
 
                 while (running.get()) {
-                    // 1. Real 12x12 FP64 matrix multiply
+                    // 1. Heavy 24x24 FP64 matrix multiply (13,824 MAC ops/iter)
                     for (r in 0 until matSize) {
                         val rowBase = r * matSize
                         for (col in 0 until matSize) {
@@ -164,35 +170,42 @@ class CpuStressRunner {
                             c[rowBase + col] = sum
                         }
                     }
-                    acc += c[workerId % c.size] * 0.0001
+                    acc += c[(workerId + localOps.toInt()) and 511] * 0.0001
                     if (acc > 10_000.0) acc -= 9_999.0
 
-                    // 2. Trig + Crypto SHA-256 mix
-                    for (i in 0 until 80) {
+                    // 2. Heavy Trig + SHA-256 + SHA-512 crypto burn
+                    for (i in 0 until 160) {
                         val x = acc + i * 0.0021
                         acc = sqrt(sin(x) * sin(x) + cos(x) * cos(x) + x)
                     }
                     input[0] = (localOps and 0xFF).toByte()
                     input[1] = ((localOps shr 8) and 0xFF).toByte()
-                    val hash = digest.digest(input)
-                    input[2] = hash[0]
-                    input[3] = hash[15]
+                    val h256 = sha256.digest(input)
+                    val h512 = sha512.digest(h256)
+                    input[2] = h512[0]
+                    input[3] = h512[31]
 
-                    // 3. Streaming RAM copy bandwidth
-                    System.arraycopy(memSrc, memOffset, memDst, memOffset, memChunk)
+                    // 3. Streaming DRAM bandwidth + strided cache-miss hops across shared 8 MB array
+                    System.arraycopy(sharedMemSrc, memOffset, memDst, 0, memChunk)
                     memOffset = (memOffset + memChunk) % bufferSizeBytes
                     localBytes += memChunk.toLong()
+                    var mix = 0
+                    for (step in 0 until 256) {
+                        chaseIdx = (chaseIdx + 4099 + (mix and 0xFF)) % bufferSizeBytes
+                        mix += sharedMemSrc[chaseIdx].toInt()
+                    }
+                    memDst[mix and (memChunk - 1)] = (mix and 0xFF).toByte()
 
                     localOps += 1L
-                    if (localOps and 0x07L == 0L) {
-                        opsCounter.addAndGet(8L)
+                    if (localOps and 0x03L == 0L) {
+                        opsCounter.addAndGet(4L)
                         bytesCopiedCounter.addAndGet(localBytes)
                         localBytes = 0L
                     }
                 }
-            }, "PartGuard-Bench-$workerId")
-            // NORM_PRIORITY - 1 puts serious load on all cores while leaving UI thread snappy
-            thread.priority = (Thread.NORM_PRIORITY - 1).coerceAtLeast(Thread.MIN_PRIORITY + 1)
+            }, "PartGuard-Burn-$workerId")
+            // Full NORM_PRIORITY engages big performance cores (not stuck on LITTLE cores)
+            thread.priority = Thread.NORM_PRIORITY
             thread.isDaemon = true
             thread.start()
             threads.add(thread)
@@ -267,6 +280,11 @@ object StressTelemetrySampler {
     ): StressSample {
         val battery = HardwareSubsystemInspector.inspectBattery(context)
         val (thermalLabel, thermalHigh) = readThermalStatus(context)
+        // Some OEMs report BATTERY_PROPERTY_CURRENT_NOW in µA, others in mA
+        val drawMa = battery.currentNowUa?.let { raw ->
+            val mag = abs(raw)
+            if (mag > 15_000) mag / 1000 else mag
+        }
         return StressSample(
             elapsedSeconds = elapsedSeconds,
             cpuKopsPerSec = cpuKopsPerSec,
@@ -275,6 +293,7 @@ object StressTelemetrySampler {
             batteryTempC = battery.temperatureCelsius,
             voltageMv = battery.voltageMv,
             currentUa = battery.currentNowUa,
+            powerDrawMa = drawMa,
             thermalLabel = thermalLabel,
             isThermalHigh = thermalHigh || battery.temperatureCelsius >= THERMAL_SAFETY_LIMIT_C,
             availableRamMb = readAvailableRamMb(context),
@@ -296,12 +315,20 @@ object StressTelemetrySampler {
 
         val peakCpu = cpuPoints.maxOrNull() ?: 0f
         val avgCpu = if (cpuPoints.isEmpty()) 0f else cpuPoints.average().toFloat()
-        val tailCpu = if (cpuPoints.size >= 3) cpuPoints.takeLast((cpuPoints.size / 3).coerceAtLeast(2)).average().toFloat() else avgCpu
+        val tailCpu = if (cpuPoints.size >= 3) {
+            cpuPoints.takeLast((cpuPoints.size / 3).coerceAtLeast(2)).average().toFloat()
+        } else {
+            avgCpu
+        }
         val cpuStability = if (peakCpu > 0f) ((tailCpu / peakCpu) * 100f).toInt().coerceIn(1, 100) else 100
 
         val peakFps = fpsPoints.maxOrNull() ?: 0f
         val avgFps = if (fpsPoints.isEmpty()) 0f else fpsPoints.average().toFloat()
-        val lowFps = if (fpsPoints.size >= 3) fpsPoints.sorted().take((fpsPoints.size / 3).coerceAtLeast(2)).average().toFloat() else avgFps
+        val lowFps = if (fpsPoints.size >= 3) {
+            fpsPoints.sorted().take((fpsPoints.size / 3).coerceAtLeast(2)).average().toFloat()
+        } else {
+            avgFps
+        }
         val gpuStability = if (peakFps > 0f) ((lowFps / peakFps) * 100f).toInt().coerceIn(1, 100) else 100
 
         val overallStability = when (mode) {
@@ -313,16 +340,16 @@ object StressTelemetrySampler {
         val avgMemMbps = if (memPoints.isEmpty()) 0f else memPoints.average().toFloat()
         val resMegapixels = ((widthPx.toLong() * heightPx.toLong()).toFloat() / 1_000_000f).coerceIn(0.8f, 8.0f)
 
-        // PartGuard deterministic benchmark scale (for comparing used phones side-by-side)
-        val cpuScore = (avgCpu * 14500f).toInt().coerceAtLeast(0)
-        val memScore = (avgMemMbps * 18f).toInt().coerceAtLeast(0)
-        val gpuScore = (avgFps * resMegapixels * 480f).toInt().coerceAtLeast(0)
+        // Recalibrated for heavier 24x24 matrix + SHA-512 + offscreen 1280x1280x2 FBO GPU passes
+        val cpuScore = (avgCpu * 72_000f).toInt().coerceAtLeast(0)
+        val memScore = (avgMemMbps * 20f).toInt().coerceAtLeast(0)
+        val gpuScore = (avgFps * resMegapixels * 1_650f).toInt().coerceAtLeast(0)
         val totalScore = cpuScore + gpuScore + memScore
 
         val tier = when {
-            totalScore >= 220_000 -> "Flagship"
-            totalScore >= 120_000 -> "Upper Mid-Range"
-            totalScore >= 60_000 -> "Mid-Range"
+            totalScore >= 250_000 -> "Flagship"
+            totalScore >= 135_000 -> "Upper Mid-Range"
+            totalScore >= 65_000 -> "Mid-Range"
             totalScore > 0 -> "Entry / Budget"
             else -> "Pending"
         }
@@ -346,7 +373,7 @@ object StressTelemetrySampler {
             else -> Triple(
                 true,
                 "Stable & Passed ($overallStability% Stability)",
-                "No restart, safe voltage sag (-${voltageSagMv} mV), and strong sustained stability under heavy load.",
+                "No restart, safe voltage sag (-${voltageSagMv} mV), and strong sustained stability under heavy heat soak.",
             )
         }
 

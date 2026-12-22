@@ -158,9 +158,19 @@ enum class ManualTestId(
     val partFocus: String,
 ) {
     CPU_GPU_STRESS(
-        title = "CPU & GPU Stress Test",
-        subtitle = "Heavy multi-core + 3D shader load to catch restarts, throttling, or battery sag",
+        title = "CPU & GPU Heat-Soak Stress",
+        subtitle = "Extreme multi-core + RAM + offscreen FBO 3D load (1–10 min) to expose heat & battery sag",
         partFocus = "SoC / Battery / Thermal",
+    ),
+    STORAGE_SPEED(
+        title = "Storage Read / Write Speed",
+        subtitle = "Real fsync sequential + random 4KB flash test to identify eMMC vs UFS 2.x/3.x/4.0",
+        partFocus = "Flash Storage (UFS/eMMC)",
+    ),
+    REFRESH_RATE_PUSH(
+        title = "Max Refresh Rate Push Test",
+        subtitle = "Forces highest supported Hz (90/120/144Hz) and measures real frame drops & smoothness",
+        partFocus = "Display Panel / Driver",
     ),
     DISPLAY_UNIFORMITY(
         title = "Display Color & Dead Pixels",
