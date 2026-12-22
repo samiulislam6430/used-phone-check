@@ -258,14 +258,14 @@ fun StorageSpeedTestScreen(
                         MetricBox(
                             label = "Seq Write (fsync)",
                             value = String.format(Locale.US, "%.0f MB/s", res.seqWriteMbps),
-                            sub = "Real flash commit",
+                            sub = "Median ${res.seqWriteMinMbps.roundToInt()}–${res.seqWriteMaxMbps.roundToInt()}",
                             accent = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.weight(1f),
                         )
                         MetricBox(
                             label = "Seq Read",
                             value = String.format(Locale.US, "%.0f MB/s", res.seqReadMbps),
-                            sub = "May include OS cache",
+                            sub = if (res.seqReadMbps > 450f && res.seqWriteMbps < 225f) "RAM cache inflated" else "May include OS cache",
                             accent = LocalStatusColors.current.pass,
                             modifier = Modifier.weight(1f),
                         )
@@ -277,7 +277,7 @@ fun StorageSpeedTestScreen(
                         MetricBox(
                             label = "Random 4KB Write",
                             value = String.format(Locale.US, "%.1f MB/s", res.randWriteMbps),
-                            sub = "${res.randWriteIops} IOPS",
+                            sub = "${res.randWriteIops} IOPS (sync)",
                             accent = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.weight(1f),
                         )
@@ -290,7 +290,11 @@ fun StorageSpeedTestScreen(
                         )
                     }
 
-                    val vStatus = if (res.autoPassed) CheckStatus.PASS else CheckStatus.ALERT
+                    val vStatus = when {
+                        !res.autoPassed -> CheckStatus.ALERT
+                        res.isBorderline -> CheckStatus.CAUTION
+                        else -> CheckStatus.PASS
+                    }
                     val vColor = statusColor(vStatus)
                     Surface(
                         modifier = Modifier
@@ -313,7 +317,10 @@ fun StorageSpeedTestScreen(
                                     label = if (res.autoPassed) "AUTO-RECORDED: PASS" else "AUTO-RECORDED: ISSUE",
                                     status = vStatus,
                                 )
-                                StatusPill(label = res.estimatedTier, status = CheckStatus.INFO)
+                                StatusPill(
+                                    label = res.estimatedTier,
+                                    status = if (res.isBorderline) CheckStatus.CAUTION else CheckStatus.INFO,
+                                )
                             }
                             Text(
                                 text = res.verdictTitle,
@@ -331,13 +338,13 @@ fun StorageSpeedTestScreen(
                     }
 
                     Text(
-                        text = "Reference fsync Write guide: <145 MB/s ≈ eMMC 5.1 • 145–380 MB/s ≈ UFS 2.0/2.1 • 380–850 MB/s ≈ UFS 2.2/3.0 • 850–1700 MB/s ≈ UFS 3.1 • >1700 MB/s ≈ UFS 4.0.",
+                        text = "Estimate guide (median sustained fsync Write, ${res.testFileSizeMb} MB file): <175 MB/s ≈ eMMC 5.1 • 175–225 MB/s = Overlap zone • 225–420 MB/s ≈ UFS 2.0/2.1 • 420–850 MB/s ≈ UFS 2.2/3.0 • 850–1700 MB/s ≈ UFS 3.1 • >1700 MB/s ≈ UFS 4.0.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } ?: run {
                     Text(
-                        text = "Tip: Write tests call fsync() so Android flushes data straight to NAND flash instead of RAM cache. Real sequential write speed is the best clue to tell eMMC 5.1 apart from UFS 2.x / 3.x / 4.0.",
+                        text = "Tip: Because Android hides the exact chip controller on most phones, this test uses a sustained median fsync write (discarding the initial cache burst) and uncached 4KB sync writes to estimate eMMC 5.1 vs UFS.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
