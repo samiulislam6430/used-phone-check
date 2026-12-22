@@ -1,0 +1,859 @@
+package com.example.ui.screens
+
+import android.opengl.GLSurfaceView
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Thermostat
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
+import com.example.hardware.CpuStressRunner
+import com.example.hardware.GpuStressRenderer
+import com.example.hardware.StressCrashGuard
+import com.example.hardware.StressCrashMarker
+import com.example.hardware.StressDuration
+import com.example.hardware.StressMode
+import com.example.hardware.StressSample
+import com.example.hardware.StressTelemetrySampler
+import com.example.model.CheckStatus
+import com.example.model.TestResult
+import com.example.ui.components.StatusPill
+import com.example.ui.components.statusColor
+import com.example.ui.theme.LocalStatusColors
+import com.example.ui.theme.MonoTextStyle
+import kotlinx.coroutines.delay
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private enum class StressRunState {
+    IDLE,
+    RUNNING,
+    COMPLETED,
+    STOPPED_EARLY,
+    STOPPED_THERMAL,
+}
+
+@Composable
+fun StressTestScreen(
+    previousCrash: StressCrashMarker?,
+    onDismissPreviousCrash: () -> Unit,
+    onResult: (TestResult) -> Unit,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var selectedMode by remember { mutableStateOf(StressMode.COMBINED) }
+    var selectedDuration by remember { mutableStateOf(StressDuration.STANDARD) }
+    var runState by remember { mutableStateOf(StressRunState.IDLE) }
+
+    val isLowRamDevice = remember(context) {
+        val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        am?.isLowRamDevice == true
+    }
+    val cpuRunner = remember { CpuStressRunner() }
+    var liveFps by remember { mutableFloatStateOf(0f) }
+    var glSurfaceViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
+    val renderer = remember {
+        GpuStressRenderer { measuredFps ->
+            liveFps = measuredFps
+        }.apply {
+            this.isLowRamDevice = isLowRamDevice
+        }
+    }
+
+    var elapsedSeconds by remember { mutableIntStateOf(0) }
+    val samples = remember { mutableStateListOf<StressSample>() }
+    var initialTempC by remember { mutableFloatStateOf(0f) }
+    var initialVoltageMv by remember { mutableIntStateOf(0) }
+    var peakCpuKops by remember { mutableFloatStateOf(0f) }
+    var minVoltageMv by remember { mutableIntStateOf(Int.MAX_VALUE) }
+    var maxTempC by remember { mutableFloatStateOf(0f) }
+
+    fun stopLoad(targetState: StressRunState) {
+        cpuRunner.stop()
+        renderer.isHeavyMode = false
+        StressCrashGuard.markCompletedCleanly(context)
+        runState = targetState
+    }
+
+    fun startLoad() {
+        samples.clear()
+        elapsedSeconds = 0
+        peakCpuKops = 0f
+        minVoltageMv = Int.MAX_VALUE
+        maxTempC = 0f
+
+        val baseline = StressTelemetrySampler.sample(context, 0, 0f, liveFps)
+        initialTempC = baseline.batteryTempC
+        initialVoltageMv = baseline.voltageMv
+        maxTempC = baseline.batteryTempC
+        if (baseline.voltageMv > 0) minVoltageMv = baseline.voltageMv
+        samples.add(baseline)
+
+        StressCrashGuard.markStarted(context, selectedMode, selectedDuration.seconds)
+        onDismissPreviousCrash()
+
+        if (selectedMode != StressMode.GPU_ONLY) {
+            cpuRunner.start(cpuRunner.coreCount)
+        }
+        renderer.isHeavyMode = selectedMode != StressMode.CPU_ONLY
+        runState = StressRunState.RUNNING
+    }
+
+    BackHandler {
+        if (runState == StressRunState.RUNNING) {
+            stopLoad(StressRunState.STOPPED_EARLY)
+        }
+        onClose()
+    }
+
+    // Keep screen awake during active stress test
+    DisposableEffect(runState) {
+        val window = (context as? android.app.Activity)?.window
+        if (runState == StressRunState.RUNNING) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Pause/Resume GLSurfaceView properly with lifecycle and clean up threads on exit
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> glSurfaceViewRef?.onPause()
+                Lifecycle.Event.ON_RESUME -> glSurfaceViewRef?.onResume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            cpuRunner.stop()
+            renderer.isHeavyMode = false
+            if (runState == StressRunState.RUNNING) {
+                StressCrashGuard.markCompletedCleanly(context)
+            }
+        }
+    }
+
+    // Live sampling loop every 1 second while running
+    LaunchedEffect(runState, selectedMode, selectedDuration) {
+        if (runState != StressRunState.RUNNING) return@LaunchedEffect
+        val total = selectedDuration.seconds
+        for (sec in 1..total) {
+            delay(1000L)
+            val cpuRate = if (selectedMode != StressMode.GPU_ONLY) {
+                cpuRunner.pollThroughputKopsPerSec()
+            } else {
+                0f
+            }
+            val sample = StressTelemetrySampler.sample(context, sec, cpuRate, liveFps)
+            samples.add(sample)
+            elapsedSeconds = sec
+            if (cpuRate > peakCpuKops) peakCpuKops = cpuRate
+            if (sample.batteryTempC > maxTempC) maxTempC = sample.batteryTempC
+            if (sample.voltageMv in 1000 until minVoltageMv) minVoltageMv = sample.voltageMv
+
+            if (sample.isThermalHigh) {
+                stopLoad(StressRunState.STOPPED_THERMAL)
+                return@LaunchedEffect
+            }
+        }
+        stopLoad(StressRunState.COMPLETED)
+    }
+
+    // Initial idle reading
+    LaunchedEffect(Unit) {
+        if (samples.isEmpty()) {
+            val idle = StressTelemetrySampler.sample(context, 0, 0f, 0f)
+            samples.add(idle)
+            initialTempC = idle.batteryTempC
+            initialVoltageMv = idle.voltageMv
+            maxTempC = idle.batteryTempC
+            minVoltageMv = idle.voltageMv
+        }
+    }
+
+    val latest = samples.lastOrNull()
+    val voltageSagMv = if (initialVoltageMv > 0 && minVoltageMv < Int.MAX_VALUE) {
+        (initialVoltageMv - minVoltageMv).coerceAtLeast(0)
+    } else {
+        0
+    }
+    val tempRiseC = (maxTempC - initialTempC).coerceAtLeast(0f)
+    val avgFps = remember(samples.size) {
+        val fpsPoints = samples.drop(1).map { it.gpuFps }.filter { it > 0.5f }
+        if (fpsPoints.isEmpty()) 0f else fpsPoints.average().toFloat()
+    }
+    val throttleDropPct = remember(samples.size, peakCpuKops) {
+        val cpuPoints = samples.drop(1).map { it.cpuKopsPerSec }.filter { it > 0f }
+        if (peakCpuKops <= 0f || cpuPoints.size < 4) {
+            0
+        } else {
+            val tailAvg = cpuPoints.takeLast(3).average().toFloat()
+            (((peakCpuKops - tailAvg) / peakCpuKops) * 100f).roundToInt().coerceIn(0, 99)
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            // Top bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IconButton(
+                    onClick = {
+                        if (runState == StressRunState.RUNNING) stopLoad(StressRunState.STOPPED_EARLY)
+                        onClose()
+                    },
+                    modifier = Modifier.testTag("stress_back_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = stringResource(R.string.action_back),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "CPU & GPU Stress Test",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "${cpuRunner.coreCount} CPU cores • Auto thermal stop at 46°C",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                StatusPill(
+                    label = when (runState) {
+                        StressRunState.IDLE -> "READY"
+                        StressRunState.RUNNING -> "LOADING"
+                        StressRunState.COMPLETED -> "DONE"
+                        StressRunState.STOPPED_EARLY -> "STOPPED"
+                        StressRunState.STOPPED_THERMAL -> "HOT STOP"
+                    },
+                    status = when (runState) {
+                        StressRunState.RUNNING -> CheckStatus.CAUTION
+                        StressRunState.COMPLETED -> CheckStatus.PASS
+                        StressRunState.STOPPED_THERMAL -> CheckStatus.ALERT
+                        else -> CheckStatus.INFO
+                    },
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Previous unexpected restart alert banner
+                AnimatedVisibility(visible = previousCrash != null) {
+                    previousCrash?.let { crash ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    LocalStatusColors.current.alert.copy(alpha = 0.6f),
+                                    MaterialTheme.shapes.medium,
+                                ),
+                            color = LocalStatusColors.current.alertContainer,
+                            shape = MaterialTheme.shapes.medium,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = LocalStatusColors.current.alert,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Previous Stress Test Interrupted",
+                                        style = MaterialTheme.typography.titleSmall.copy(
+                                            color = LocalStatusColors.current.alert,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                    )
+                                    Text(
+                                        text = "The last ${crash.modeLabel} (${crash.durationSeconds}s) run did not finish cleanly. If the phone restarted or froze, treat this as a serious battery/board red flag.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Real OpenGL ES 2.0 GPU Stress Viewport
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(172.dp)
+                        .clip(MaterialTheme.shapes.large)
+                        .border(
+                            1.dp,
+                            if (runState == StressRunState.RUNNING) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                            MaterialTheme.shapes.large,
+                        ),
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            GLSurfaceView(ctx).apply {
+                                setEGLContextClientVersion(2)
+                                setRenderer(renderer)
+                                renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                                glSurfaceViewRef = this
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // HUD Overlay on GL viewport
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter)
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.Black.copy(alpha = 0.58f))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = when {
+                                    runState == StressRunState.RUNNING && selectedMode == StressMode.CPU_ONLY -> "GPU: Idle (CPU Test)"
+                                    runState == StressRunState.RUNNING && isLowRamDevice -> "GPU SHADER: ADAPTIVE (16x)"
+                                    runState == StressRunState.RUNNING -> "GPU SHADER: HEAVY (28x)"
+                                    else -> "GPU SHADER: STANDBY"
+                                },
+                                style = MonoTextStyle.copy(color = Color(0xFFC2EBFF)),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.Black.copy(alpha = 0.58f))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "%.0f FPS", liveFps),
+                                style = MonoTextStyle.copy(
+                                    color = Color(0xFF10B981),
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        }
+                    }
+                    // Bottom thermal overlay
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                            .background(Color.Black.copy(alpha = 0.42f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Thermal: ${latest?.thermalLabel ?: "—"}",
+                            style = MonoTextStyle.copy(color = Color.White),
+                        )
+                        Text(
+                            text = if (runState == StressRunState.RUNNING) {
+                                "${elapsedSeconds}s / ${selectedDuration.seconds}s"
+                            } else {
+                                "RAM Free: ${latest?.availableRamMb ?: 0} MB"
+                            },
+                            style = MonoTextStyle.copy(color = Color.White.copy(alpha = 0.85f)),
+                        )
+                    }
+                }
+
+                // Controls (Mode & Duration)
+                if (runState != StressRunState.RUNNING) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Workload Mode",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StressMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = selectedMode == mode,
+                                    onClick = { selectedMode = mode },
+                                    label = { Text(mode.label) },
+                                    modifier = Modifier.testTag("stress_mode_${mode.name.lowercase()}"),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                    ),
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Duration",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StressDuration.entries.forEach { dur ->
+                                FilterChip(
+                                    selected = selectedDuration == dur,
+                                    onClick = { selectedDuration = dur },
+                                    label = { Text(dur.label) },
+                                    modifier = Modifier.testTag("stress_dur_${dur.seconds}"),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    LinearProgressIndicator(
+                        progress = { elapsedSeconds.toFloat() / selectedDuration.seconds.toFloat() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    )
+                }
+
+                // Start / Stop primary control
+                if (runState == StressRunState.RUNNING) {
+                    Button(
+                        onClick = { stopLoad(StressRunState.STOPPED_EARLY) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("stress_stop_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = LocalStatusColors.current.alert,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Stop Test (${selectedDuration.seconds - elapsedSeconds}s left)")
+                    }
+                } else {
+                    Button(
+                        onClick = { startLoad() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("stress_start_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (runState == StressRunState.IDLE) {
+                                "Start ${selectedMode.label} Test (${selectedDuration.label})"
+                            } else {
+                                "Run Again (${selectedDuration.label})"
+                            }
+                        )
+                    }
+                }
+
+                // 4 Live Hardware Telemetry Tiles
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StressMetricTile(
+                        title = "CPU Rate",
+                        value = String.format(Locale.US, "%.1f k/s", latest?.cpuKopsPerSec ?: 0f),
+                        sub = if (throttleDropPct > 0) "Throttle -$throttleDropPct%" else "Peak ${String.format(Locale.US, "%.1f", peakCpuKops)}",
+                        icon = Icons.Rounded.Memory,
+                        status = if (throttleDropPct >= 35) CheckStatus.CAUTION else CheckStatus.INFO,
+                        modifier = Modifier.weight(1f),
+                    )
+                    StressMetricTile(
+                        title = "GPU Frame Rate",
+                        value = String.format(Locale.US, "%.0f FPS", liveFps),
+                        sub = if (avgFps > 0f) "Avg ${String.format(Locale.US, "%.0f", avgFps)} FPS" else "OpenGL ES 2.0",
+                        icon = Icons.Rounded.Speed,
+                        status = if (avgFps in 1f..24f) CheckStatus.CAUTION else CheckStatus.PASS,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StressMetricTile(
+                        title = "Battery Temp",
+                        value = String.format(Locale.US, "%.1f°C", latest?.batteryTempC ?: 0f),
+                        sub = "Rise +${String.format(Locale.US, "%.1f°C", tempRiseC)}",
+                        icon = Icons.Rounded.Thermostat,
+                        status = when {
+                            (latest?.batteryTempC ?: 0f) >= 44f -> CheckStatus.ALERT
+                            (latest?.batteryTempC ?: 0f) >= 40f -> CheckStatus.CAUTION
+                            else -> CheckStatus.PASS
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    StressMetricTile(
+                        title = "Battery Voltage",
+                        value = "${latest?.voltageMv ?: 0} mV",
+                        sub = "Sag -${voltageSagMv} mV",
+                        icon = Icons.Rounded.BatteryAlert,
+                        status = when {
+                            voltageSagMv >= 280 -> CheckStatus.ALERT
+                            voltageSagMv >= 160 -> CheckStatus.CAUTION
+                            else -> CheckStatus.PASS
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                // Live Sparkline Charts
+                if (samples.size > 1) {
+                    SparklineCard(
+                        title = if (selectedMode == StressMode.GPU_ONLY) "GPU FPS History" else "CPU Throughput Trend (k iter/s)",
+                        values = if (selectedMode == StressMode.GPU_ONLY) {
+                            samples.drop(1).map { it.gpuFps }
+                        } else {
+                            samples.drop(1).map { it.cpuKopsPerSec }
+                        },
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    SparklineCard(
+                        title = "Battery Voltage Stability (mV)",
+                        values = samples.map { it.voltageMv.toFloat() },
+                        color = when {
+                            voltageSagMv >= 280 -> LocalStatusColors.current.alert
+                            voltageSagMv >= 160 -> LocalStatusColors.current.caution
+                            else -> LocalStatusColors.current.pass
+                        },
+                    )
+                }
+
+                // Post-run summary & buyer guidance
+                if (runState == StressRunState.COMPLETED || runState == StressRunState.STOPPED_THERMAL) {
+                    val hasRisk = runState == StressRunState.STOPPED_THERMAL || voltageSagMv >= 280 || throttleDropPct >= 40
+                    val verdictColor = if (hasRisk) LocalStatusColors.current.caution else LocalStatusColors.current.pass
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, verdictColor.copy(alpha = 0.55f), MaterialTheme.shapes.medium),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = when {
+                                    runState == StressRunState.STOPPED_THERMAL -> "Auto-Stopped for Thermal Safety"
+                                    voltageSagMv >= 280 -> "High Voltage Sag Detected (-${voltageSagMv} mV)"
+                                    throttleDropPct >= 40 -> "Heavy Thermal Throttling (-$throttleDropPct%)"
+                                    else -> "Completed Without Restart or Crash"
+                                },
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = verdictColor,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                            Text(
+                                text = when {
+                                    runState == StressRunState.STOPPED_THERMAL ->
+                                        "Battery temperature reached ${String.format(Locale.US, "%.1f°C", maxTempC)}. Fast overheating can indicate dried thermal paste, poor repair, or weak battery."
+                                    voltageSagMv >= 280 ->
+                                        "A sharp voltage drop under load is the #1 sign of a degraded or cheap aftermarket battery that causes sudden restarts during gaming/camera use."
+                                    throttleDropPct >= 40 ->
+                                        "CPU speed dropped significantly from peak. Check if the back feels abnormally hot."
+                                    else ->
+                                        "Temp rose +${String.format(Locale.US, "%.1f°C", tempRiseC)}, voltage sag was -${voltageSagMv} mV, and average GPU frame rate was ${String.format(Locale.US, "%.0f", avgFps)} FPS. No crash or reboot occurred."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else if (runState == StressRunState.IDLE) {
+                    Text(
+                        text = "Tip: If this used phone restarts, freezes, or drops more than 280 mV during a 60s stress run, its battery or motherboard may have hidden issues. Leave it unplugged during the test for an accurate voltage-sag check.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Pass / Issue Footer
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        if (runState == StressRunState.RUNNING) stopLoad(StressRunState.STOPPED_EARLY)
+                        onResult(TestResult.FAIL)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                        .testTag("stress_mark_fail_button"),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = LocalStatusColors.current.alert,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Cancel, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_fail))
+                }
+                Button(
+                    onClick = {
+                        if (runState == StressRunState.RUNNING) stopLoad(StressRunState.STOPPED_EARLY)
+                        onResult(TestResult.PASS)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                        .testTag("stress_mark_pass_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = LocalStatusColors.current.pass,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_pass))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StressMetricTile(
+    title: String,
+    value: String,
+    sub: String,
+    icon: ImageVector,
+    status: CheckStatus,
+    modifier: Modifier = Modifier,
+) {
+    val accent = statusColor(status)
+    Surface(
+        modifier = modifier
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+            )
+            Text(
+                text = sub,
+                style = MonoTextStyle.copy(color = accent),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SparklineCard(
+    title: String,
+    values: List<Float>,
+    color: Color,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                val min = values.minOrNull() ?: 0f
+                val max = values.maxOrNull() ?: 0f
+                Text(
+                    text = String.format(Locale.US, "%.0f – %.0f", min, max),
+                    style = MonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
+                )
+            }
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(66.dp),
+            ) {
+                if (values.size < 2) return@Canvas
+                val minVal = values.minOrNull() ?: 0f
+                val maxVal = values.maxOrNull() ?: 1f
+                val span = (maxVal - minVal).coerceAtLeast(1f)
+                val stepX = size.width / (values.size - 1).coerceAtLeast(1)
+                val path = Path()
+                values.forEachIndexed { idx, v ->
+                    val x = idx * stepX
+                    val norm = (v - minVal) / span
+                    val y = size.height - (norm * size.height * 0.78f + size.height * 0.11f)
+                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(
+                    path = path,
+                    color = color,
+                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        }
+    }
+}

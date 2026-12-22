@@ -1,0 +1,6 @@
+{
+  "name": "PartGuard",
+  "description": "Used-phone hardware integrity inspector with live diagnostics, tamper checks, and hands-on buyer tests.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
