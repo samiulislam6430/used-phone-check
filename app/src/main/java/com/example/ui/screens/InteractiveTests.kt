@@ -93,6 +93,7 @@ fun InteractiveTestOverlay(
     previousCrash: StressCrashMarker? = null,
     onDismissPreviousCrash: () -> Unit = {},
     onResult: (TestResult) -> Unit,
+    onAutoResult: (TestResult) -> Unit = {},
     onClose: () -> Unit,
 ) {
     BackHandler { onClose() }
@@ -122,7 +123,10 @@ fun InteractiveTestOverlay(
         )
         ManualTestId.CPU_GPU_STRESS -> StressTestScreen(
             previousCrash = previousCrash,
+            displayWidthPx = snapshot.display.widthPx,
+            displayHeightPx = snapshot.display.heightPx,
             onDismissPreviousCrash = onDismissPreviousCrash,
+            onAutoResult = onAutoResult,
             onResult = onResult,
             onClose = onClose,
         )

@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -75,6 +77,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.hardware.BenchmarkSummary
 import com.example.hardware.CpuStressRunner
 import com.example.hardware.GpuStressRenderer
 import com.example.hardware.StressCrashGuard
@@ -104,7 +107,10 @@ private enum class StressRunState {
 @Composable
 fun StressTestScreen(
     previousCrash: StressCrashMarker?,
+    displayWidthPx: Int = 1080,
+    displayHeightPx: Int = 2400,
     onDismissPreviousCrash: () -> Unit,
+    onAutoResult: (TestResult) -> Unit = {},
     onResult: (TestResult) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -135,24 +141,45 @@ fun StressTestScreen(
     var initialTempC by remember { mutableFloatStateOf(0f) }
     var initialVoltageMv by remember { mutableIntStateOf(0) }
     var peakCpuKops by remember { mutableFloatStateOf(0f) }
+    var peakMemMbps by remember { mutableFloatStateOf(0f) }
     var minVoltageMv by remember { mutableIntStateOf(Int.MAX_VALUE) }
     var maxTempC by remember { mutableFloatStateOf(0f) }
+    var benchmarkSummary by remember { mutableStateOf<BenchmarkSummary?>(null) }
 
     fun stopLoad(targetState: StressRunState) {
         cpuRunner.stop()
         renderer.isHeavyMode = false
         StressCrashGuard.markCompletedCleanly(context)
         runState = targetState
+        if (targetState == StressRunState.COMPLETED || targetState == StressRunState.STOPPED_THERMAL) {
+            val sag = if (initialVoltageMv > 0 && minVoltageMv < Int.MAX_VALUE) {
+                (initialVoltageMv - minVoltageMv).coerceAtLeast(0)
+            } else {
+                0
+            }
+            val summary = StressTelemetrySampler.computeBenchmarkSummary(
+                mode = selectedMode,
+                samples = samples.toList(),
+                widthPx = displayWidthPx,
+                heightPx = displayHeightPx,
+                voltageSagMv = sag,
+                stoppedThermal = targetState == StressRunState.STOPPED_THERMAL,
+            )
+            benchmarkSummary = summary
+            onAutoResult(if (summary.autoPassed) TestResult.PASS else TestResult.FAIL)
+        }
     }
 
     fun startLoad() {
         samples.clear()
         elapsedSeconds = 0
         peakCpuKops = 0f
+        peakMemMbps = 0f
         minVoltageMv = Int.MAX_VALUE
         maxTempC = 0f
+        benchmarkSummary = null
 
-        val baseline = StressTelemetrySampler.sample(context, 0, 0f, liveFps)
+        val baseline = StressTelemetrySampler.sample(context, 0, 0f, 0f, liveFps)
         initialTempC = baseline.batteryTempC
         initialVoltageMv = baseline.voltageMv
         maxTempC = baseline.batteryTempC
@@ -163,7 +190,7 @@ fun StressTestScreen(
         onDismissPreviousCrash()
 
         if (selectedMode != StressMode.GPU_ONLY) {
-            cpuRunner.start(cpuRunner.coreCount)
+            cpuRunner.start(cpuRunner.coreCount, isLowRamDevice)
         }
         renderer.isHeavyMode = selectedMode != StressMode.CPU_ONLY
         runState = StressRunState.RUNNING
@@ -215,15 +242,16 @@ fun StressTestScreen(
         val total = selectedDuration.seconds
         for (sec in 1..total) {
             delay(1000L)
-            val cpuRate = if (selectedMode != StressMode.GPU_ONLY) {
-                cpuRunner.pollThroughputKopsPerSec()
+            val (cpuRate, memMbps) = if (selectedMode != StressMode.GPU_ONLY) {
+                cpuRunner.pollMetrics()
             } else {
-                0f
+                0f to 0f
             }
-            val sample = StressTelemetrySampler.sample(context, sec, cpuRate, liveFps)
+            val sample = StressTelemetrySampler.sample(context, sec, cpuRate, memMbps, liveFps)
             samples.add(sample)
             elapsedSeconds = sec
             if (cpuRate > peakCpuKops) peakCpuKops = cpuRate
+            if (memMbps > peakMemMbps) peakMemMbps = memMbps
             if (sample.batteryTempC > maxTempC) maxTempC = sample.batteryTempC
             if (sample.voltageMv in 1000 until minVoltageMv) minVoltageMv = sample.voltageMv
 
@@ -238,7 +266,7 @@ fun StressTestScreen(
     // Initial idle reading
     LaunchedEffect(Unit) {
         if (samples.isEmpty()) {
-            val idle = StressTelemetrySampler.sample(context, 0, 0f, 0f)
+            val idle = StressTelemetrySampler.sample(context, 0, 0f, 0f, 0f)
             samples.add(idle)
             initialTempC = idle.batteryTempC
             initialVoltageMv = idle.voltageMv
@@ -265,6 +293,25 @@ fun StressTestScreen(
         } else {
             val tailAvg = cpuPoints.takeLast(3).average().toFloat()
             (((peakCpuKops - tailAvg) / peakCpuKops) * 100f).roundToInt().coerceIn(0, 99)
+        }
+    }
+    val liveCpuStability = remember(samples.size, peakCpuKops) {
+        val cpuPoints = samples.drop(1).map { it.cpuKopsPerSec }.filter { it > 0f }
+        if (peakCpuKops <= 0f || cpuPoints.isEmpty()) {
+            null
+        } else {
+            val tail = if (cpuPoints.size >= 3) cpuPoints.takeLast((cpuPoints.size / 3).coerceAtLeast(2)).average().toFloat() else cpuPoints.average().toFloat()
+            ((tail / peakCpuKops) * 100f).toInt().coerceIn(1, 100)
+        }
+    }
+    val liveGpuStability = remember(samples.size) {
+        val fpsPoints = samples.drop(1).map { it.gpuFps }.filter { it > 0.5f }
+        val peakFps = fpsPoints.maxOrNull() ?: 0f
+        if (peakFps <= 0f || fpsPoints.isEmpty()) {
+            null
+        } else {
+            val low = if (fpsPoints.size >= 3) fpsPoints.sorted().take((fpsPoints.size / 3).coerceAtLeast(2)).average().toFloat() else fpsPoints.average().toFloat()
+            ((low / peakFps) * 100f).toInt().coerceIn(1, 100)
         }
     }
 
@@ -303,22 +350,23 @@ fun StressTestScreen(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = "${cpuRunner.coreCount} CPU cores • Auto thermal stop at 46°C",
+                        text = "${cpuRunner.coreCount} CPU cores • Heavy benchmark • Thermal stop 47.5°C",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                val summary = benchmarkSummary
                 StatusPill(
                     label = when (runState) {
                         StressRunState.IDLE -> "READY"
                         StressRunState.RUNNING -> "LOADING"
-                        StressRunState.COMPLETED -> "DONE"
+                        StressRunState.COMPLETED -> if (summary?.autoPassed == true) "AUTO PASS" else "ISSUE"
                         StressRunState.STOPPED_EARLY -> "STOPPED"
                         StressRunState.STOPPED_THERMAL -> "HOT STOP"
                     },
                     status = when (runState) {
                         StressRunState.RUNNING -> CheckStatus.CAUTION
-                        StressRunState.COMPLETED -> CheckStatus.PASS
+                        StressRunState.COMPLETED -> if (summary?.autoPassed == true) CheckStatus.PASS else CheckStatus.ALERT
                         StressRunState.STOPPED_THERMAL -> CheckStatus.ALERT
                         else -> CheckStatus.INFO
                     },
@@ -421,9 +469,9 @@ fun StressTestScreen(
                         ) {
                             Text(
                                 text = when {
-                                    runState == StressRunState.RUNNING && selectedMode == StressMode.CPU_ONLY -> "GPU: Idle (CPU Test)"
-                                    runState == StressRunState.RUNNING && isLowRamDevice -> "GPU SHADER: ADAPTIVE (16x)"
-                                    runState == StressRunState.RUNNING -> "GPU SHADER: HEAVY (28x)"
+                                    runState == StressRunState.RUNNING && selectedMode == StressMode.CPU_ONLY -> "GPU: Idle (CPU + RAM)"
+                                    runState == StressRunState.RUNNING && isLowRamDevice -> "GPU SHADER: ADAPTIVE (24x)"
+                                    runState == StressRunState.RUNNING -> "GPU SHADER: EXTREME (42x)"
                                     else -> "GPU SHADER: STANDBY"
                                 },
                                 style = MonoTextStyle.copy(color = Color(0xFFC2EBFF)),
@@ -478,14 +526,16 @@ fun StressTestScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             StressMode.entries.forEach { mode ->
                                 FilterChip(
                                     selected = selectedMode == mode,
                                     onClick = { selectedMode = mode },
-                                    label = { Text(mode.label) },
+                                    label = { Text(mode.label, maxLines = 1) },
                                     modifier = Modifier.testTag("stress_mode_${mode.name.lowercase()}"),
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -622,10 +672,37 @@ fun StressTestScreen(
                     )
                 }
 
+                // RAM Bandwidth + Live Stability strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StressMetricTile(
+                        title = "RAM Bandwidth",
+                        value = String.format(Locale.US, "%.0f MB/s", latest?.memBandwidthMbps ?: 0f),
+                        sub = if (peakMemMbps > 0f) "Peak ${String.format(Locale.US, "%.0f", peakMemMbps)} MB/s" else "Streaming copy",
+                        icon = Icons.Rounded.Storage,
+                        status = CheckStatus.INFO,
+                        modifier = Modifier.weight(1f),
+                    )
+                    StressMetricTile(
+                        title = "Live Stability",
+                        value = "C ${liveCpuStability?.let { "$it%" } ?: "—"} • G ${liveGpuStability?.let { "$it%" } ?: "—"}",
+                        sub = "Target ≥ 70% stable",
+                        icon = Icons.Rounded.CheckCircle,
+                        status = when {
+                            (liveCpuStability ?: 100) < 70 || (liveGpuStability ?: 100) < 70 -> CheckStatus.CAUTION
+                            liveCpuStability != null || liveGpuStability != null -> CheckStatus.PASS
+                            else -> CheckStatus.INFO
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
                 // Live Sparkline Charts
                 if (samples.size > 1) {
                     SparklineCard(
-                        title = if (selectedMode == StressMode.GPU_ONLY) "GPU FPS History" else "CPU Throughput Trend (k iter/s)",
+                        title = if (selectedMode == StressMode.GPU_ONLY) "GPU FPS History" else "CPU Throughput Trend (k ops/s)",
                         values = if (selectedMode == StressMode.GPU_ONLY) {
                             samples.drop(1).map { it.gpuFps }
                         } else {
@@ -644,52 +721,18 @@ fun StressTestScreen(
                     )
                 }
 
-                // Post-run summary & buyer guidance
-                if (runState == StressRunState.COMPLETED || runState == StressRunState.STOPPED_THERMAL) {
-                    val hasRisk = runState == StressRunState.STOPPED_THERMAL || voltageSagMv >= 280 || throttleDropPct >= 40
-                    val verdictColor = if (hasRisk) LocalStatusColors.current.caution else LocalStatusColors.current.pass
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, verdictColor.copy(alpha = 0.55f), MaterialTheme.shapes.medium),
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = when {
-                                    runState == StressRunState.STOPPED_THERMAL -> "Auto-Stopped for Thermal Safety"
-                                    voltageSagMv >= 280 -> "High Voltage Sag Detected (-${voltageSagMv} mV)"
-                                    throttleDropPct >= 40 -> "Heavy Thermal Throttling (-$throttleDropPct%)"
-                                    else -> "Completed Without Restart or Crash"
-                                },
-                                style = MaterialTheme.typography.titleSmall.copy(
-                                    color = verdictColor,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                            )
-                            Text(
-                                text = when {
-                                    runState == StressRunState.STOPPED_THERMAL ->
-                                        "Battery temperature reached ${String.format(Locale.US, "%.1f°C", maxTempC)}. Fast overheating can indicate dried thermal paste, poor repair, or weak battery."
-                                    voltageSagMv >= 280 ->
-                                        "A sharp voltage drop under load is the #1 sign of a degraded or cheap aftermarket battery that causes sudden restarts during gaming/camera use."
-                                    throttleDropPct >= 40 ->
-                                        "CPU speed dropped significantly from peak. Check if the back feels abnormally hot."
-                                    else ->
-                                        "Temp rose +${String.format(Locale.US, "%.1f°C", tempRiseC)}, voltage sag was -${voltageSagMv} mV, and average GPU frame rate was ${String.format(Locale.US, "%.0f", avgFps)} FPS. No crash or reboot occurred."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                // Post-run Benchmark & Stability Results Card
+                val summary = benchmarkSummary
+                if ((runState == StressRunState.COMPLETED || runState == StressRunState.STOPPED_THERMAL) && summary != null) {
+                    BenchmarkResultsCard(
+                        summary = summary,
+                        tempRiseC = tempRiseC,
+                        voltageSagMv = voltageSagMv,
+                        avgFps = avgFps,
+                    )
                 } else if (runState == StressRunState.IDLE) {
                     Text(
-                        text = "Tip: If this used phone restarts, freezes, or drops more than 280 mV during a 60s stress run, its battery or motherboard may have hidden issues. Leave it unplugged during the test for an accurate voltage-sag check.",
+                        text = "Tip: Heavy mode runs 12×12 matrix math, SHA-256 hashing, streaming RAM copy, and a 42× volumetric OpenGL shader. If the phone stays cool, avoids restart, and keeps ≥70% stability with <280 mV sag, it auto-marks PASS. Unplug charger for an accurate voltage-sag check.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -855,5 +898,180 @@ private fun SparklineCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun BenchmarkResultsCard(
+    summary: BenchmarkSummary,
+    tempRiseC: Float,
+    voltageSagMv: Int,
+    avgFps: Float,
+) {
+    val verdictStatus = if (summary.autoPassed) CheckStatus.PASS else CheckStatus.ALERT
+    val verdictColor = statusColor(verdictStatus)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.5.dp, verdictColor.copy(alpha = 0.65f), MaterialTheme.shapes.medium)
+            .testTag("benchmark_results_card"),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill(
+                    label = if (summary.autoPassed) "AUTO-RECORDED: PASS" else "AUTO-RECORDED: ISSUE",
+                    status = verdictStatus,
+                )
+                StatusPill(
+                    label = summary.tierLabel,
+                    status = CheckStatus.INFO,
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = String.format(Locale.US, "%,d", summary.totalScore),
+                    style = MaterialTheme.typography.displaySmall.copy(
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                )
+                Text(
+                    text = "PartGuard Benchmark Score (for side-by-side comparison)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ScoreChipBox("CPU", String.format(Locale.US, "%,d", summary.cpuScore), Modifier.weight(1f))
+                ScoreChipBox("GPU", String.format(Locale.US, "%,d", summary.gpuScore), Modifier.weight(1f))
+                ScoreChipBox("RAM", String.format(Locale.US, "%,d", summary.memScore), Modifier.weight(1f))
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                StabilityBarRow("CPU Stability", summary.cpuStabilityPct)
+                StabilityBarRow("GPU Stability", summary.gpuStabilityPct)
+                StabilityBarRow("Overall Stability", summary.overallStabilityPct, emphasized = true)
+            }
+
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = summary.verdictTitle,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            color = verdictColor,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                    Text(
+                        text = summary.verdictReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "Temp rise +${String.format(Locale.US, "%.1f°C", tempRiseC)} • Voltage sag -${voltageSagMv} mV • Avg ${String.format(Locale.US, "%.0f", avgFps)} FPS",
+                        style = MonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScoreChipBox(
+    label: String,
+    score: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = score,
+            style = MonoTextStyle.copy(
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun StabilityBarRow(
+    label: String,
+    percent: Int,
+    emphasized: Boolean = false,
+) {
+    val status = when {
+        percent >= 80 -> CheckStatus.PASS
+        percent >= 70 -> CheckStatus.CAUTION
+        else -> CheckStatus.ALERT
+    }
+    val barColor = statusColor(status)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = if (emphasized) {
+                    MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                } else {
+                    MaterialTheme.typography.bodySmall
+                },
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "$percent%",
+                style = MonoTextStyle.copy(
+                    color = barColor,
+                    fontWeight = FontWeight.Bold,
+                ),
+            )
+        }
+        LinearProgressIndicator(
+            progress = { (percent / 100f).coerceIn(0f, 1f) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (emphasized) 9.dp else 6.dp)
+                .clip(RoundedCornerShape(5.dp)),
+            color = barColor,
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        )
     }
 }

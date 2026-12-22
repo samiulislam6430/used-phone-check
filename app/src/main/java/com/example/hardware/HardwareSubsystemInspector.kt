@@ -156,8 +156,8 @@ object HardwareSubsystemInspector {
         )
 
         // Camera summary
-        val rearCount = cameras.count { it.facing == "Rear" }
-        val frontCount = cameras.count { it.facing == "Front" }
+        val frontCount = cameras.count { it.facing.startsWith("Front", ignoreCase = true) }
+        val rearCount = cameras.size - frontCount
         val oisCount = cameras.count { it.hasOis }
         val hasLevel3OrFull = cameras.any { it.hardwareLevel == "LEVEL_3" || it.hardwareLevel == "FULL" }
         items.add(
@@ -171,7 +171,7 @@ object HardwareSubsystemInspector {
                     append(if (oisCount > 0) "OIS detected ($oisCount) • " else "No OIS reported • ")
                     append(if (hasLevel3OrFull) "FULL/LEVEL_3 pipeline" else "LIMITED/LEGACY pipeline")
                 },
-                buyerTip = "Clone or badly repaired phones often fail to list ultrawide/telephoto sub-cameras, lose OIS, or drop to LEGACY camera level."
+                buyerTip = "On Xiaomi/Redmi/Oppo/Realme phones, OEM firmware often hides Ultrawide, Macro & Depth lenses from 3rd-party apps. Open the stock Camera app and test 0.6x / Macro / Portrait too!"
             )
         )
 
@@ -572,71 +572,120 @@ object HardwareSubsystemInspector {
 
     private fun inspectCameras(context: Context): List<CameraSpec> {
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return emptyList()
-        return try {
-            cm.cameraIdList.mapNotNull { id ->
-                runCatching {
-                    val chars = cm.getCameraCharacteristics(id)
-                    val facing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
-                        CameraCharacteristics.LENS_FACING_BACK -> "Rear"
-                        CameraCharacteristics.LENS_FACING_FRONT -> "Front"
-                        CameraCharacteristics.LENS_FACING_EXTERNAL -> "External"
-                        else -> "Unknown"
-                    }
-                    val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-                    val mp = if (pixelArray != null) {
-                        val value = (pixelArray.width.toLong() * pixelArray.height.toLong()) / 1_000_000.0
-                        String.format(Locale.US, "%.1f MP", value)
-                    } else {
-                        "Unknown"
-                    }
-                    val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-                    val sensorMm = if (physSize != null) {
-                        String.format(Locale.US, "%.2f × %.2f mm", physSize.width, physSize.height)
-                    } else {
-                        "—"
-                    }
-                    val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    val focalStr = focals?.firstOrNull()?.let { String.format(Locale.US, "%.2f mm", it) } ?: "—"
-                    val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
-                    val apertureStr = apertures?.firstOrNull()?.let { String.format(Locale.US, "f/%.2f", it) } ?: "—"
+        val discovered = linkedMapOf<String, CameraSpec>()
 
-                    val hwLevel = when (chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
-                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
-                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
-                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
-                        else -> "UNKNOWN"
-                    }
-                    val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-                    val hasOis = oisModes?.any { it == CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON } == true
-                    val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                    val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-                    val supportsRaw = caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true
-                    val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        chars.physicalCameraIds.toList()
-                    } else {
-                        emptyList()
-                    }
+        fun parseCameraId(id: String, isHiddenProbe: Boolean, parentLogicalId: String? = null) {
+            if (discovered.containsKey(id)) return
+            runCatching {
+                val chars = cm.getCameraCharacteristics(id)
+                val facingInt = chars.get(CameraCharacteristics.LENS_FACING) ?: return
+                val facing = when (facingInt) {
+                    CameraCharacteristics.LENS_FACING_BACK -> "Rear"
+                    CameraCharacteristics.LENS_FACING_FRONT -> "Front"
+                    CameraCharacteristics.LENS_FACING_EXTERNAL -> "External"
+                    else -> "Unknown"
+                }
+                val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                val mpValue = if (pixelArray != null) {
+                    (pixelArray.width.toLong() * pixelArray.height.toLong()) / 1_000_000.0
+                } else {
+                    0.0
+                }
+                val mp = if (mpValue > 0.0) {
+                    if (mpValue >= 10.0) String.format(Locale.US, "%.0f MP", mpValue)
+                    else String.format(Locale.US, "%.1f MP", mpValue)
+                } else {
+                    "Unknown"
+                }
+                val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                val sensorMm = if (physSize != null) {
+                    String.format(Locale.US, "%.2f × %.2f mm", physSize.width, physSize.height)
+                } else {
+                    "—"
+                }
+                val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                val focalStr = focal?.let { String.format(Locale.US, "%.2f mm", it) } ?: "—"
+                val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+                val apertureStr = apertures?.firstOrNull()?.let { String.format(Locale.US, "f/%.2f", it) } ?: "—"
 
-                    CameraSpec(
-                        id = id,
-                        facing = facing,
-                        megapixels = mp,
-                        sensorSizeMm = sensorMm,
-                        focalLengthMm = focalStr,
-                        aperture = apertureStr,
-                        hardwareLevel = hwLevel,
-                        hasOis = hasOis,
-                        hasFlash = hasFlash,
-                        supportsRaw = supportsRaw,
-                        physicalIds = physicalIds,
-                    )
-                }.getOrNull()
+                // Compute approximate 35mm equivalent focal length for smart lens role labeling
+                val equiv35 = if (focal != null && physSize != null && physSize.width > 0f && physSize.height > 0f) {
+                    val sensorDiag = sqrt((physSize.width * physSize.width + physSize.height * physSize.height).toDouble())
+                    (focal * (43.27 / sensorDiag)).toFloat()
+                } else {
+                    null
+                }
+                val roleLabel = when {
+                    facing == "Front" -> "Front Selfie"
+                    mpValue in 0.1..2.8 -> "Macro / Depth"
+                    equiv35 != null && equiv35 < 19.5f -> "Ultrawide"
+                    equiv35 != null && equiv35 > 45f -> "Telephoto"
+                    mpValue in 3.0..10.0 && parentLogicalId != null -> "Aux / Ultrawide"
+                    isHiddenProbe -> "Rear Aux"
+                    else -> "Rear Main"
+                }
+                val facingDisplay = when {
+                    parentLogicalId != null -> "$roleLabel (via ID $parentLogicalId)"
+                    isHiddenProbe -> "$roleLabel (OEM Aux)"
+                    else -> roleLabel
+                }
+
+                val hwLevel = when (chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+                    else -> "UNKNOWN"
+                }
+                val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                val hasOis = oisModes?.any { it == CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON } == true
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                val supportsRaw = caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true
+                val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    chars.physicalCameraIds.toList()
+                } else {
+                    emptyList()
+                }
+
+                discovered[id] = CameraSpec(
+                    id = id,
+                    facing = facingDisplay,
+                    megapixels = mp,
+                    sensorSizeMm = sensorMm,
+                    focalLengthMm = focalStr,
+                    aperture = apertureStr,
+                    hardwareLevel = hwLevel,
+                    hasOis = hasOis,
+                    hasFlash = hasFlash,
+                    supportsRaw = supportsRaw,
+                    physicalIds = physicalIds,
+                )
+
+                // Also inspect every physical sub-camera nested inside a logical multi-camera!
+                physicalIds.forEach { physId ->
+                    parseCameraId(physId, isHiddenProbe = false, parentLogicalId = id)
+                }
             }
-        } catch (_: Exception) {
-            emptyList()
         }
+
+        // 1. Standard public camera IDs reported by CameraManager
+        runCatching {
+            cm.cameraIdList.forEach { id -> parseCameraId(id, isHiddenProbe = false) }
+        }
+
+        // 2. Safely probe common OEM-hidden auxiliary IDs (Xiaomi/Redmi/Poco, Oppo/Realme, Samsung)
+        // Note: On MIUI/HyperOS devices (like Redmi 10 2022), Ultrawide/Macro/Depth are often hidden
+        // outside cameraIdList from third-party apps.
+        val auxCandidates = listOf("2", "3", "4", "5", "6", "7", "20", "21", "22", "23", "50", "51", "60", "61", "62")
+        auxCandidates.forEach { candidate ->
+            if (!discovered.containsKey(candidate)) {
+                parseCameraId(candidate, isHiddenProbe = true)
+            }
+        }
+
+        return discovered.values.toList()
     }
 
     private fun inspectSensors(context: Context): List<SensorSpec> {

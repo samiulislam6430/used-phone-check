@@ -178,9 +178,11 @@ class PartGuardViewModel(application: Application) : AndroidViewModel(applicatio
         _activeTest.value = null
     }
 
-    fun recordTestResult(testId: ManualTestId, result: TestResult) {
+    fun recordTestResult(testId: ManualTestId, result: TestResult, closeOverlay: Boolean = true) {
         _manualResults.update { it + (testId to result) }
-        _activeTest.value = null
+        if (closeOverlay) {
+            _activeTest.value = null
+        }
     }
 
     fun toggleChecklistItem(id: String) {
@@ -226,7 +228,7 @@ class PartGuardViewModel(application: Application) : AndroidViewModel(applicatio
                 String.format(Locale.US, "%.1f", snap.battery.temperatureCelsius)
             }°C${snap.battery.cycleCount?.let { " • $it cyc" } ?: ""}",
             displaySummary = "${snap.display.widthPx}×${snap.display.heightPx} • ${maxHz}Hz",
-            cameraSummary = "${snap.cameras.count { it.facing == "Rear" }} Rear / ${snap.cameras.count { it.facing == "Front" }} Front",
+            cameraSummary = "${snap.cameras.count { !it.facing.startsWith("Front", ignoreCase = true) }} Rear / ${snap.cameras.count { it.facing.startsWith("Front", ignoreCase = true) }} Front",
             sensorCount = snap.sensors.size,
             manualPassed = score.manualPassed,
             manualFailed = score.manualFailed,
@@ -331,7 +333,7 @@ class PartGuardViewModel(application: Application) : AndroidViewModel(applicatio
         sb.appendLine("• Root Check: ${if (snap.rootIndicatorFound) "Indicators Found" else "Clean"}")
         sb.appendLine("• Battery: ${snap.battery.healthLabel}, ${snap.battery.levelPercent}%, ${snap.battery.voltageMv} mV, ${snap.battery.temperatureCelsius}°C")
         sb.appendLine("• Display: ${snap.display.widthPx}x${snap.display.heightPx} (${snap.display.supportedRefreshHz.maxOrNull()?.roundToInt() ?: 60}Hz)")
-        sb.appendLine("• Cameras: ${snap.cameras.count { it.facing == "Rear" }} Rear / ${snap.cameras.count { it.facing == "Front" }} Front")
+        sb.appendLine("• Cameras: ${snap.cameras.count { !it.facing.startsWith("Front", ignoreCase = true) }} Rear / ${snap.cameras.count { it.facing.startsWith("Front", ignoreCase = true) }} Front")
         sb.appendLine("• Sensors: ${snap.sensors.size} detected")
         sb.appendLine()
         sb.appendLine("Hands-On Buyer Tests:")

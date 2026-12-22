@@ -111,10 +111,13 @@ fun PartGuardApp(
             previousCrash = uiState.previousStressCrash,
             onDismissPreviousCrash = viewModel::dismissStressCrashWarning,
             onResult = { result ->
-                viewModel.recordTestResult(activeTest, result)
+                viewModel.recordTestResult(activeTest, result, closeOverlay = true)
                 scope.launch {
                     snackbarHostState.showSnackbar("Saved ${activeTest.title}: ${result.name}")
                 }
+            },
+            onAutoResult = { result ->
+                viewModel.recordTestResult(activeTest, result, closeOverlay = false)
             },
             onClose = { viewModel.closeTest() },
         )

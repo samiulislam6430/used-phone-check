@@ -131,21 +131,22 @@ class GpuStressRenderer(
                 vec2 uv = (gl_FragCoord.xy - 0.5 * uResolution) / min(uResolution.x, uResolution.y);
                 vec2 z = uv * 1.45;
                 float accum = 0.0;
-                int maxIter = uHeavy > 0.8 ? 28 : (uHeavy > 0.2 ? 16 : 6);
+                int maxIter = uHeavy > 0.8 ? 42 : (uHeavy > 0.2 ? 24 : 6);
 
-                for (int i = 0; i < 28; i++) {
+                for (int i = 0; i < 42; i++) {
                     if (i >= maxIter) break;
                     float fi = float(i);
-                    float a = uTime * 0.45 + fi * 0.31;
-                    z = vec2(
-                        sin(z.x * 1.7 + a) * cos(z.y * 1.7 - a) + z.x * 0.42,
-                        cos(z.x * 1.5 - a) * sin(z.y * 1.5 + a) + z.y * 0.42
+                    float a = uTime * 0.48 + fi * 0.29;
+                    vec2 q = vec2(
+                        sin(z.x * 1.85 + a) * cos(z.y * 1.72 - a) + z.x * 0.46,
+                        cos(z.x * 1.62 - a) * sin(z.y * 1.88 + a) + z.y * 0.46
                     );
+                    z = q + 0.14 * vec2(sin(q.y * 2.7 + fi), cos(q.x * 2.7 - fi));
                     float d = length(z);
-                    accum += exp(-abs(d - 0.9) * 3.8);
+                    accum += exp(-abs(d - 0.92) * 3.4) + 0.12 * abs(sin(d * 5.0 - uTime));
                 }
 
-                float norm = uHeavy > 0.8 ? 7.5 : (uHeavy > 0.2 ? 5.0 : 2.8);
+                float norm = uHeavy > 0.8 ? 11.5 : (uHeavy > 0.2 ? 7.2 : 3.0);
                 float intensity = clamp(accum / norm, 0.0, 1.0);
                 vec3 bg = vec3(0.04, 0.06, 0.09);
                 vec3 cyan = vec3(0.22, 0.74, 0.97);

@@ -156,8 +156,28 @@ fun PartsInspectorScreen(
                     Spacer(Modifier.height(4.dp))
                     SectionHeader(
                         title = "Camera Modules (${snapshot.cameras.size})",
-                        subtitle = "Detected directly from Camera2 hardware metadata",
+                        subtitle = "Parsed from Camera2 logical, physical & auxiliary lens IDs",
                     )
+                }
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant,
+                                MaterialTheme.shapes.small,
+                            ),
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                    ) {
+                        Text(
+                            text = "Note: Some brands (Xiaomi/Redmi, Oppo, Realme) restrict Ultrawide, Macro, or Depth lenses from third-party apps in firmware. If a lens is missing here, test 0.6x, Macro, and Portrait modes directly in the stock Camera app.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
                 }
                 items(snapshot.cameras, key = { "cam_${it.id}" }) { cam ->
                     CameraModuleCard(camera = cam)
@@ -265,7 +285,7 @@ private fun CameraModuleCard(camera: CameraSpec) {
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${camera.facing} Camera • ID ${camera.id}",
+                        text = "${camera.facing} • ID ${camera.id}",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
