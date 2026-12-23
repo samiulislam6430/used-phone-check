@@ -32,6 +32,8 @@ data class StressSample(
     val memBandwidthMbps: Float,
     val gpuFps: Float,
     val batteryTempC: Float,
+    val cpuTempC: Float? = null,
+    val cpuTempSource: String? = null,
     val voltageMv: Int,
     val currentUa: Int?,
     val powerDrawMa: Int?,
@@ -246,6 +248,80 @@ object StressTelemetrySampler {
 
     const val THERMAL_SAFETY_LIMIT_C = 47.5f
 
+    // Cached thermal zone discovered on first probe so 1Hz polling avoids rescanning 60+ sysfs dirs
+    @Volatile
+    private var cpuZoneProbed = false
+    @Volatile
+    private var cachedCpuZoneTempPath: String? = null
+    @Volatile
+    private var cachedCpuZoneName: String? = null
+
+    private fun parseThermalTemp(raw: String?): Float? {
+        val value = raw?.trim()?.toFloatOrNull() ?: return null
+        val tempC = when {
+            value > 1000f -> value / 1000f
+            value > 150f -> value / 10f
+            else -> value
+        }
+        return if (tempC in 15f..115f) tempC else null
+    }
+
+    private fun readTextSafely(path: String): String? = runCatching {
+        java.io.File(path).takeIf { it.canRead() }?.readText()?.trim()
+    }.getOrNull()
+
+    fun readCpuTempC(): Pair<Float?, String?> {
+        cachedCpuZoneTempPath?.let { path ->
+            val t = parseThermalTemp(readTextSafely(path))
+            if (t != null) return t to cachedCpuZoneName
+        }
+        if (cpuZoneProbed && cachedCpuZoneTempPath == null) {
+            return null to null
+        }
+
+        val highKeywords = listOf(
+            "mtktscpu", "cpu_therm", "cpu-therm", "cpuss", "cpu-0", "cpu-1",
+            "bigcore", "littlecore", "cluster", "tsens_tz_sensor", "ap_ntc", "cpu",
+        )
+        val mediumKeywords = listOf("soc_therm", "soc", "ap", "skin", "board")
+        val skipKeywords = listOf(
+            "battery", "batt", "charger", "chg", "usb", "pmic",
+            "pa_therm", "mdm", "modem", "quiet", "wifi", "wlan", "cam", "flash",
+        )
+
+        var bestPriority = 0
+        var bestTemp = -1f
+        var bestPath: String? = null
+        var bestLabel: String? = null
+
+        for (i in 0..64) {
+            val base = "/sys/class/thermal/thermal_zone$i"
+            val type = readTextSafely("$base/type")?.lowercase() ?: continue
+            if (skipKeywords.any { it in type }) continue
+            val priority = when {
+                highKeywords.any { it in type } -> 2
+                mediumKeywords.any { it in type } -> 1
+                else -> 0
+            }
+            if (priority == 0) continue
+            val tempC = parseThermalTemp(readTextSafely("$base/temp")) ?: continue
+            if (priority > bestPriority || (priority == bestPriority && tempC > bestTemp)) {
+                bestPriority = priority
+                bestTemp = tempC
+                bestPath = "$base/temp"
+                bestLabel = type.take(14)
+            }
+        }
+
+        cpuZoneProbed = true
+        if (bestPath != null && bestTemp > 0f) {
+            cachedCpuZoneTempPath = bestPath
+            cachedCpuZoneName = bestLabel
+            return bestTemp to bestLabel
+        }
+        return null to null
+    }
+
     fun readThermalStatus(context: Context): Pair<String, Boolean> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return "Standard" to false
@@ -280,6 +356,7 @@ object StressTelemetrySampler {
     ): StressSample {
         val battery = HardwareSubsystemInspector.inspectBattery(context)
         val (thermalLabel, thermalHigh) = readThermalStatus(context)
+        val (cpuTempC, cpuTempSource) = readCpuTempC()
         // Some OEMs report BATTERY_PROPERTY_CURRENT_NOW in µA, others in mA
         val drawMa = battery.currentNowUa?.let { raw ->
             val mag = abs(raw)
@@ -291,6 +368,8 @@ object StressTelemetrySampler {
             memBandwidthMbps = memBandwidthMbps,
             gpuFps = gpuFps,
             batteryTempC = battery.temperatureCelsius,
+            cpuTempC = cpuTempC,
+            cpuTempSource = cpuTempSource,
             voltageMv = battery.voltageMv,
             currentUa = battery.currentNowUa,
             powerDrawMa = drawMa,

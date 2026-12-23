@@ -21,7 +21,8 @@ object LiveSensorMonitor {
 
     fun observeProximityAndLight(context: Context): Flow<ProximityLightReading> = callbackFlow {
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        val proxSensor = sm?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
+        val proxSensor = sm?.getDefaultSensor(Sensor.TYPE_PROXIMITY, true)
+            ?: sm?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
         val lightSensor = sm?.getDefaultSensor(Sensor.TYPE_LIGHT)
 
         var currentProx: Float? = null
@@ -55,10 +56,10 @@ object LiveSensorMonitor {
         }
 
         if (proxSensor != null) {
-            sm.registerListener(listener, proxSensor, SensorManager.SENSOR_DELAY_UI)
+            sm?.registerListener(listener, proxSensor, SensorManager.SENSOR_DELAY_FASTEST, 0)
         }
         if (lightSensor != null) {
-            sm.registerListener(listener, lightSensor, SensorManager.SENSOR_DELAY_UI)
+            sm?.registerListener(listener, lightSensor, SensorManager.SENSOR_DELAY_FASTEST, 0)
         }
 
         awaitClose {
@@ -84,7 +85,7 @@ object LiveSensorMonitor {
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
 
-        sm.registerListener(listener, pressureSensor, SensorManager.SENSOR_DELAY_GAME)
+        sm.registerListener(listener, pressureSensor, SensorManager.SENSOR_DELAY_GAME, 0)
 
         awaitClose {
             sm.unregisterListener(listener)

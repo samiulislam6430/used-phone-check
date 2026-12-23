@@ -540,7 +540,10 @@ private fun ProximityLightTest(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
-    val reading by LiveSensorMonitor.observeProximityAndLight(context).collectAsState(
+    val proxLightFlow = remember(context) {
+        LiveSensorMonitor.observeProximityAndLight(context)
+    }
+    val reading by proxLightFlow.collectAsState(
         initial = ProximityLightReading(
             hasProximity = true,
             proximityCm = null,
@@ -549,13 +552,35 @@ private fun ProximityLightTest(
             lightLux = null,
         )
     )
-    val isNear = reading.proximityCm != null && reading.proximityMaxRange != null &&
-        reading.proximityCm!! < reading.proximityMaxRange!!
-    val activeColor = if (isNear) LocalStatusColors.current.pass else MaterialTheme.colorScheme.primary
+    val maxRangeThreshold = (reading.proximityMaxRange ?: 5f).let { if (it <= 0f) 1f else it }
+    val isNear = reading.proximityCm != null && reading.proximityCm!! < maxRangeThreshold
+
+    var wasNear by remember { mutableStateOf(false) }
+    var nearTriggers by remember { mutableIntStateOf(0) }
+    var minLux by remember { mutableStateOf<Float?>(null) }
+    var maxLux by remember { mutableStateOf<Float?>(null) }
+
+    DisposableEffect(isNear, reading.lightLux) {
+        if (isNear && !wasNear) {
+            nearTriggers += 1
+        }
+        wasNear = isNear
+        reading.lightLux?.let { lux ->
+            minLux = minLux?.let { minOf(it, lux) } ?: lux
+            maxLux = maxLux?.let { maxOf(it, lux) } ?: lux
+        }
+        onDispose { }
+    }
+
+    val activeColor = when {
+        isNear -> LocalStatusColors.current.pass
+        reading.proximityCm != null -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.secondary
+    }
 
     TestShell(
         title = "Proximity & Light Sensor",
-        instruction = "Wave your hand close to the top speaker/camera bezel",
+        instruction = "Cover the top speaker/camera bezel to trigger NEAR and drop lux",
         onClose = onClose,
         onPass = { onResult(TestResult.PASS) },
         onFail = { onResult(TestResult.FAIL) },
@@ -563,7 +588,7 @@ private fun ProximityLightTest(
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(24.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -577,7 +602,7 @@ private fun ProximityLightTest(
                     Text(
                         text = when {
                             !reading.hasProximity -> "N/A"
-                            reading.proximityCm == null -> "WAITING"
+                            reading.proximityCm == null -> "READY"
                             isNear -> "NEAR"
                             else -> "FAR"
                         },
@@ -589,10 +614,22 @@ private fun ProximityLightTest(
                     Text(
                         text = reading.proximityCm?.let {
                             String.format(Locale.US, "%.1f cm", it)
-                        } ?: "No reading yet",
+                        } ?: "Wave hand near bezel",
                         style = MonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
                     )
                 }
+            }
+
+            if (reading.hasProximity) {
+                Text(
+                    text = if (nearTriggers > 0) {
+                        "Proximity triggered $nearTriggers× ✓"
+                    } else {
+                        "Waiting for hand wave over top bezel"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (nearTriggers > 0) LocalStatusColors.current.pass else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             Surface(
@@ -622,6 +659,12 @@ private fun ProximityLightTest(
                             color = MaterialTheme.colorScheme.onSurface,
                         ),
                     )
+                    if (minLux != null && maxLux != null) {
+                        Text(
+                            text = String.format(Locale.US, "Min %.0f lux  •  Max %.0f lux", minLux, maxLux),
+                            style = MonoTextStyle.copy(color = MaterialTheme.colorScheme.primary),
+                        )
+                    }
                     Text(
                         text = "Cover the top bezel: lux should drop near 0 and proximity should switch to NEAR.",
                         style = MaterialTheme.typography.bodySmall,
@@ -641,7 +684,10 @@ private fun BarometerSealTest(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
-    val currentHpa by LiveSensorMonitor.observeBarometer(context).collectAsState(initial = null)
+    val barometerFlow = remember(context) {
+        LiveSensorMonitor.observeBarometer(context)
+    }
+    val currentHpa by barometerFlow.collectAsState(initial = null)
     val history = remember { mutableStateListOf<Float>() }
     var baseline by remember { mutableFloatStateOf(0f) }
     var maxDelta by remember { mutableFloatStateOf(0f) }

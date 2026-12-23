@@ -144,6 +144,7 @@ fun StressTestScreen(
     var peakMemMbps by remember { mutableFloatStateOf(0f) }
     var minVoltageMv by remember { mutableIntStateOf(Int.MAX_VALUE) }
     var maxTempC by remember { mutableFloatStateOf(0f) }
+    var maxCpuTempC by remember { mutableFloatStateOf(0f) }
     var benchmarkSummary by remember { mutableStateOf<BenchmarkSummary?>(null) }
 
     fun stopLoad(targetState: StressRunState) {
@@ -177,12 +178,14 @@ fun StressTestScreen(
         peakMemMbps = 0f
         minVoltageMv = Int.MAX_VALUE
         maxTempC = 0f
+        maxCpuTempC = 0f
         benchmarkSummary = null
 
         val baseline = StressTelemetrySampler.sample(context, 0, 0f, 0f, liveFps)
         initialTempC = baseline.batteryTempC
         initialVoltageMv = baseline.voltageMv
         maxTempC = baseline.batteryTempC
+        baseline.cpuTempC?.let { maxCpuTempC = it }
         if (baseline.voltageMv > 0) minVoltageMv = baseline.voltageMv
         samples.add(baseline)
 
@@ -253,6 +256,7 @@ fun StressTestScreen(
             if (cpuRate > peakCpuKops) peakCpuKops = cpuRate
             if (memMbps > peakMemMbps) peakMemMbps = memMbps
             if (sample.batteryTempC > maxTempC) maxTempC = sample.batteryTempC
+            sample.cpuTempC?.let { if (it > maxCpuTempC) maxCpuTempC = it }
             if (sample.voltageMv in 1000 until minVoltageMv) minVoltageMv = sample.voltageMv
 
             if (sample.isThermalHigh) {
@@ -271,6 +275,7 @@ fun StressTestScreen(
             initialTempC = idle.batteryTempC
             initialVoltageMv = idle.voltageMv
             maxTempC = idle.batteryTempC
+            idle.cpuTempC?.let { maxCpuTempC = it }
             minVoltageMv = idle.voltageMv
         }
     }
@@ -641,7 +646,7 @@ fun StressTestScreen(
                         value = String.format(Locale.US, "%.0f FPS", liveFps),
                         sub = if (avgFps > 0f) "Avg ${String.format(Locale.US, "%.0f", avgFps)} FPS" else "OpenGL ES 2.0",
                         icon = Icons.Rounded.Speed,
-                        status = if (avgFps in 1f..24f) CheckStatus.CAUTION else CheckStatus.PASS,
+                        status = if ((liveGpuStability ?: 100) < 70) CheckStatus.CAUTION else CheckStatus.INFO,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -698,6 +703,42 @@ fun StressTestScreen(
                             liveCpuStability != null || liveGpuStability != null -> CheckStatus.PASS
                             else -> CheckStatus.INFO
                         },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                // CPU / SoC Temperature + Live Power Draw row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val cpuTempNow = latest?.cpuTempC
+                    StressMetricTile(
+                        title = "CPU / SoC Temp",
+                        value = cpuTempNow?.let { String.format(Locale.US, "%.1f°C", it) } ?: "Blocked",
+                        sub = if (cpuTempNow != null) {
+                            val peakStr = if (maxCpuTempC > 0f) "Peak ${String.format(Locale.US, "%.1f°C", maxCpuTempC)}" else "Live"
+                            val src = latest.cpuTempSource?.let { " • $it" }.orEmpty()
+                            "$peakStr$src"
+                        } else {
+                            "Hidden by Android OS"
+                        },
+                        icon = Icons.Rounded.Thermostat,
+                        status = when {
+                            cpuTempNow == null -> CheckStatus.INFO
+                            cpuTempNow >= 85f -> CheckStatus.ALERT
+                            cpuTempNow >= 70f -> CheckStatus.CAUTION
+                            else -> CheckStatus.PASS
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    val powerMa = latest?.powerDrawMa
+                    StressMetricTile(
+                        title = "Power Draw",
+                        value = powerMa?.let { "$it mA" } ?: "N/A",
+                        sub = "Thermal: ${latest?.thermalLabel ?: "Nominal"}",
+                        icon = Icons.Rounded.Speed,
+                        status = if (latest?.isThermalHigh == true) CheckStatus.ALERT else CheckStatus.INFO,
                         modifier = Modifier.weight(1f),
                     )
                 }

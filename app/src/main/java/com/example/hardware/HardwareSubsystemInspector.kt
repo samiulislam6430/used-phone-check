@@ -591,6 +591,7 @@ object HardwareSubsystemInspector {
             val hasOis: Boolean,
             val hasFlash: Boolean,
             val supportsRaw: Boolean,
+            val isMonochrome: Boolean,
             val physicalIds: List<String>,
         )
 
@@ -650,6 +651,11 @@ object HardwareSubsystemInspector {
                 val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
                 val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
                 val supportsRaw = caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true
+                val colorFilter = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+                val isMonoCfa = colorFilter == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO
+                val isMonoCap = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MONOCHROME) == true
+                val isMonochrome = isMonoCfa || isMonoCap
                 val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     chars.physicalCameraIds.toList()
                 } else {
@@ -673,6 +679,7 @@ object HardwareSubsystemInspector {
                     hasOis = hasOis,
                     hasFlash = hasFlash,
                     supportsRaw = supportsRaw,
+                    isMonochrome = isMonochrome,
                     physicalIds = physicalIds,
                 )
 
@@ -707,6 +714,18 @@ object HardwareSubsystemInspector {
 
         val uniqueList = mutableListOf<RawCamMeta>()
         for (cand in sortedCandidates) {
+            // Skip redundant logical multi-camera wrappers (e.g. OEM Portrait/Bokeh ID 5 combining physical lenses 0 + 3)
+            // when their physical sensors are already detected as standalone entries.
+            val isRedundantLogicalGroup = cand.physicalIds.size >= 2 &&
+                cand.physicalIds.all { pid ->
+                    val member = rawMap[pid]
+                    member != null && member.parentLogicalId == null
+                }
+            val isHiddenLogicalAlias = cand.isHiddenProbe &&
+                cand.physicalIds.isNotEmpty() &&
+                cand.physicalIds.any { pid -> uniqueList.any { it.id == pid } }
+            if (isRedundantLogicalGroup || isHiddenLogicalAlias) continue
+
             val isDuplicate = uniqueList.any { existing ->
                 if (existing.facingGroup != cand.facingGroup) return@any false
                 val mpDiff = kotlin.math.abs(existing.mpValue - cand.mpValue)
@@ -751,7 +770,9 @@ object HardwareSubsystemInspector {
             val roleLabel = when {
                 cam.facingGroup == "Front" -> "Front Selfie"
                 isMainRear -> "Rear Main"
+                cam.mpValue in 0.1..2.8 && cam.isMonochrome -> "Depth • Mono"
                 cam.mpValue in 0.1..2.8 -> "Macro / Depth"
+                cam.isMonochrome -> "Mono Sensor"
                 cam.mpValue >= 20.0 && genuinelyWiderThanMain -> "Ultrawide"
                 cam.mpValue >= 20.0 -> "Rear Main Alt"
                 genuinelyWiderThanMain -> "Ultrawide"

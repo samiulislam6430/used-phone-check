@@ -46,6 +46,8 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -53,10 +55,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -98,10 +100,30 @@ fun PartGuardApp(
     var showSaveDialog by rememberSaveable { mutableStateOf(false) }
     var noteDraft by rememberSaveable { mutableStateOf("") }
     val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
+    var pendingToast by remember { mutableStateOf<String?>(null) }
 
     val activeTest = uiState.activeTest
     val snapshot = uiState.snapshot
+
+    // Show each confirmation message strictly once, and dismiss immediately if a test opens
+    // so Material's SnackbarHostState never replays stale queued messages across overlay switches.
+    LaunchedEffect(activeTest, pendingToast) {
+        if (activeTest != null) {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            pendingToast = null
+            return@LaunchedEffect
+        }
+        val message = pendingToast ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        try {
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Short,
+            )
+        } finally {
+            if (pendingToast == message) pendingToast = null
+        }
+    }
 
     // Full-screen interactive hardware test overlay
     if (activeTest != null && snapshot != null) {
@@ -111,10 +133,9 @@ fun PartGuardApp(
             previousCrash = uiState.previousStressCrash,
             onDismissPreviousCrash = viewModel::dismissStressCrashWarning,
             onResult = { result ->
+                val title = activeTest.title
                 viewModel.recordTestResult(activeTest, result, closeOverlay = true)
-                scope.launch {
-                    snackbarHostState.showSnackbar("Saved ${activeTest.title}: ${result.name}")
-                }
+                pendingToast = "Saved $title: ${result.name}"
             },
             onAutoResult = { result ->
                 viewModel.recordTestResult(activeTest, result, closeOverlay = false)
@@ -218,7 +239,16 @@ fun PartGuardApp(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        actionColor = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            },
             topBar = {
                 TopAppBar(
                     title = {
@@ -384,9 +414,7 @@ fun PartGuardApp(
                             noteDraft = ""
                             showSaveDialog = false
                             currentTab = AppTab.REPORTS
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Inspection report saved locally")
-                            }
+                            pendingToast = "Inspection report saved locally"
                         }
                     },
                     modifier = Modifier.testTag("confirm_save_report_button"),
